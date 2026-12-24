@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "tx-backend"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -658,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "tx-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "tx-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "globset",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "tx-policy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "regex",
