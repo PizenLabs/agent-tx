@@ -218,7 +218,11 @@ fn tier2_blocked_without_token_and_escalates_with_token() {
     assert_eq!(r["risk_tier"], "tier2");
 
     // With a valid token: escalated (attempted execution, so not exit 2).
-    let token = tx_core::sha256_hex(format!("{tx_id}git push origin main").as_bytes());
+    let cmd: Vec<String> = ["git", "push", "origin", "main"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let token = tx_policy::approve_token(&tx_id, ".", &cmd);
     let o2 = run_in(
         dir.path(),
         &[

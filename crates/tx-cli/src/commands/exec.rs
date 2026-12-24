@@ -15,6 +15,10 @@ use crate::output::emit_json;
 use crate::supervisor::run_command;
 use crate::ExecArgs;
 
+/// Working directory, relative to the shadow root, in which `tx exec` runs.
+/// This value is part of the approval-token frame and `receipt.cwd_rel`.
+pub const EXEC_CWD_REL: &str = ".";
+
 pub fn run(args: &ExecArgs, json_out: bool) -> Result<i32> {
     let cwd = std::env::current_dir().context("reading cwd")?;
     let ctx = TxContext::load(&args.tx_id, &cwd)?;
@@ -30,7 +34,7 @@ pub fn run(args: &ExecArgs, json_out: bool) -> Result<i32> {
     let command = &args.command;
     match classify_command(&ctx.policy, command) {
         RiskTier::Tier2 => {
-            let expected = approve_token(ctx.id(), command);
+            let expected = approve_token(ctx.id(), EXEC_CWD_REL, command);
             match &args.approve {
                 Some(tok) if *tok == expected => {
                     execute(&ctx, command, RiskTier::Tier2, Decision::Escalate, json_out)
@@ -94,7 +98,7 @@ fn execute(
     receipt.changed_files = changed;
     receipt.stdout_path = format!("receipts/{stdout_name}");
     receipt.stderr_path = format!("receipts/{stderr_name}");
-    receipt.truncated = outcome.stdout_truncated || outcome.stderr_truncated;
+    receipt.truncated = outcome.truncated();
 
     let receipt_path = receipts.join(format!("{seq_str}.json"));
     std::fs::write(&receipt_path, serde_json::to_string_pretty(&receipt)?)?;
@@ -161,7 +165,7 @@ fn block(ctx: &TxContext, command: &[String], json_out: bool) -> Result<i32> {
         eprintln!(
             "  approve: tx exec {} --approve {} -- {}",
             ctx.id(),
-            approve_token(ctx.id(), command),
+            approve_token(ctx.id(), EXEC_CWD_REL, command),
             command.join(" ")
         );
     }

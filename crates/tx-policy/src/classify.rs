@@ -40,19 +40,46 @@ fn matches(pattern: &str, haystack: &str) -> bool {
     }
 }
 
-/// The `--approve` token for a tier-2 command:
+/// Domain separator for the approval-token framing. Bump the suffix only for
+/// an incompatible change; `ohgo` must use the identical prefix.
+pub const APPROVE_TOKEN_DOMAIN: &[u8] = b"agent-tx.approve.v2";
+
+fn push_field(buf: &mut Vec<u8>, field: &[u8]) {
+    buf.extend_from_slice(&(field.len() as u64).to_be_bytes());
+    buf.extend_from_slice(field);
+}
+
+/// The `--approve` token for a tier-2 command.
+///
+/// The token is SHA-256 (hex) over a domain-separated, length-prefixed frame:
 ///
 /// ```text
-/// sha256_hex(tx_id ++ command.join(" "))
+/// "agent-tx.approve.v2\0"
+/// u64_be(len(tx_id))    || tx_id
+/// u64_be(len(cwd_rel))  || cwd_rel
+/// u64_be(argc)
+/// for each argv element:
+///     u64_be(len(arg))  || arg
 /// ```
 ///
-/// `ohgo` (Go) must compute the same value: `sha256(txID + strings.Join(cmd, " "))`,
-/// hex-encoded. The joined command is the *argv* joined by single spaces, not
-/// a shell-quoted string.
-pub fn approve_token(tx_id: &str, command: &[String]) -> String {
-    let joined = command.join(" ");
-    let data = format!("{tx_id}{joined}");
-    sha256_hex(data.as_bytes())
+/// `cwd_rel` is the `/`-relative working directory recorded in the receipt
+/// (`"."` for `tx exec`, which always runs at the shadow root). Length
+/// prefixes and the argc field make every framing unambiguous: no
+/// concatenation of `tx_id`, `cwd_rel` and argv can collide with a different
+/// split. `ohgo` (Go) must compute the same frame; the old naive
+/// `sha256(tx_id + strings.Join(argv, " "))` token is rejected.
+pub fn approve_token(tx_id: &str, cwd_rel: &str, command: &[String]) -> String {
+    let mut buf =
+        Vec::with_capacity(APPROVE_TOKEN_DOMAIN.len() + 1 + tx_id.len() + cwd_rel.len() + 64);
+    buf.extend_from_slice(APPROVE_TOKEN_DOMAIN);
+    buf.push(0);
+    push_field(&mut buf, tx_id.as_bytes());
+    push_field(&mut buf, cwd_rel.as_bytes());
+    buf.extend_from_slice(&(command.len() as u64).to_be_bytes());
+    for arg in command {
+        push_field(&mut buf, arg.as_bytes());
+    }
+    sha256_hex(&buf)
 }
 
 #[cfg(test)]
@@ -122,11 +149,49 @@ mod tests {
     }
 
     #[test]
-    fn token_is_deterministic() {
-        let cmd = vec!["git".to_string(), "push".to_string()];
-        assert_eq!(approve_token("tx-1", &cmd), approve_token("tx-1", &cmd));
-        assert_ne!(approve_token("tx-1", &cmd), approve_token("tx-2", &cmd));
-        let expected = tx_core::sha256_hex(b"tx-1git push");
-        assert_eq!(approve_token("tx-1", &cmd), expected);
+    fn token_is_deterministic_golden_and_domain_separated() {
+        let cmd: Vec<String> = ["git", "push", "origin", "main"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let tok = approve_token("tx-20261224-00", ".", &cmd);
+        assert_eq!(tok, approve_token("tx-20261224-00", ".", &cmd));
+        // Golden vector: pins the Rust implementation to the README/ohgo
+        // contract. Update only with a domain-version bump.
+        assert_eq!(
+            tok,
+            "5b7bf19312e7f97477269f66133b110d370923686e13b3d6512de4d3be57064b"
+        );
+        // Old naive sha256(tx_id + join(cmd, " ")) must not match.
+        let legacy = tx_core::sha256_hex(b"tx-20261224-00git push origin main");
+        assert_ne!(tok, legacy);
+    }
+
+    #[test]
+    fn token_framing_prevents_split_and_boundary_collisions() {
+        let a = vec!["c".to_string()];
+        let b = vec!["bc".to_string()];
+        // Naive concatenation collided for ("tx-ab", ["c"]) vs ("tx-a", ["bc"]).
+        assert_ne!(
+            approve_token("tx-ab", ".", &a),
+            approve_token("tx-a", ".", &b)
+        );
+        // tx_id / cwd_rel swap.
+        assert_ne!(approve_token("ab", "c", &a), approve_token("a", "bc", &a));
+        // argv boundaries: one arg with a space vs two args.
+        assert_ne!(
+            approve_token("tx-1", ".", &["a b".to_string()]),
+            approve_token("tx-1", ".", &["a".to_string(), "b".to_string()])
+        );
+        // cwd_rel is part of the frame.
+        assert_ne!(
+            approve_token("tx-1", ".", &a),
+            approve_token("tx-1", "src", &a)
+        );
+        // argc distinguishes [] from [""].
+        assert_ne!(
+            approve_token("tx-1", ".", &[]),
+            approve_token("tx-1", ".", &[String::new()])
+        );
     }
 }
