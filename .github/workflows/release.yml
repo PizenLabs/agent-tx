@@ -39,6 +39,6 @@ jobs:
           cp "target/${{ matrix.target }}/release/tx" dist/
           cp README.md LICENSE dist/
           tar -C dist -czf "${{ matrix.archive }}" .
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: ${{ matrix.archive }}
