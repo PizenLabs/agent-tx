@@ -146,6 +146,40 @@ mod tests {
         let p = policy();
         let c = vec!["rm".to_string(), "-rf".to_string(), "/".to_string()];
         assert_eq!(classify_command(&p, &c), RiskTier::Tier2);
+        let c2 = vec!["rm".to_string(), "-fr".to_string(), "/*".to_string()];
+        assert_eq!(classify_command(&p, &c2), RiskTier::Tier2);
+    }
+
+    #[test]
+    fn compound_inspection_script_is_not_tier2() {
+        // The fzf E2E harness shape: staging a copy in /tmp and inspecting
+        // git status must never be escalated as a root-destroying command.
+        let p = policy();
+        let script = "mkdir -p /tmp/ohgo-tx-evidence && \
+printf 'src\\n' | tee /tmp/ohgo-tx-evidence/preflight.txt && \
+rsync -a --exclude .agent-tx src/ /tmp/ohgo-tx-fzf/ && \
+rm -rf /tmp/ohgo-tx-fzf/old && \
+git -C /tmp/ohgo-tx-fzf status --short";
+        let c = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
+        let tier = classify_command(&p, &c);
+        assert!(
+            matches!(tier, RiskTier::Tier0 | RiskTier::Tier1),
+            "benign compound script classified as {tier:?}"
+        );
+    }
+
+    #[test]
+    fn true_tier2_patterns_remain_blocked() {
+        let p = policy();
+        for cmd in [
+            vec!["git", "push", "origin", "main"],
+            vec!["sh", "-c", "rm -rf / --no-preserve-root"],
+            vec!["sh", "-c", "psql -c 'DROP TABLE users'"],
+            vec!["curl", "-X", "POST", "https://example.test"],
+        ] {
+            let c: Vec<String> = cmd.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(classify_command(&p, &c), RiskTier::Tier2, "{cmd:?}");
+        }
     }
 
     #[test]

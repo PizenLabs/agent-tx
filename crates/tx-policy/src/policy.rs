@@ -128,7 +128,9 @@ env:
 rules:
   tier2_patterns:
     - "git push"
-    - "rm -rf /"
+    # Root-only recursive force delete: `/tmp/x` and other absolute paths
+    # are not root targets and must not trip Tier 2.
+    - 'rm\s+-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r)[a-zA-Z]*\s+/(?:\s|$|\*|;|&|\|)'
     - "DROP TABLE"
     - "curl .*-X POST"
   # Tier 1: execute inside shadow, flag for review at commit time.
