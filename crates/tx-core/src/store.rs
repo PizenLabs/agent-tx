@@ -71,9 +71,49 @@ impl TxStore {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        let conn = Connection::open(db_path)
-            .with_context(|| format!("opening state db {}", db_path.display()))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Parallel `tx` processes opening a fresh state.db race on the
+        // one-time WAL transition and schema creation. `PRAGMA journal_mode`
+        // can report SQLITE_BUSY immediately (without honouring the busy
+        // handler) while another connection holds the exclusive lock, so
+        // retry the whole init with bounded backoff. Once WAL is active, the
+        // pragma is skipped on later opens.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut attempt: u64 = 0;
+        loop {
+            match Self::open_once(db_path) {
+                Ok(store) => return Ok(store),
+                Err(e) => {
+                    let busy = matches!(
+                        &e,
+                        rusqlite::Error::SqliteFailure(err, _)
+                            if matches!(
+                                err.code,
+                                rusqlite::ErrorCode::DatabaseBusy
+                                    | rusqlite::ErrorCode::DatabaseLocked
+                            )
+                    );
+                    if busy && std::time::Instant::now() < deadline {
+                        attempt += 1;
+                        let backoff = std::time::Duration::from_millis((5 * attempt).min(100));
+                        std::thread::sleep(backoff);
+                        continue;
+                    }
+                    return Err(e)
+                        .with_context(|| format!("opening state db {}", db_path.display()));
+                }
+            }
+        }
+    }
+
+    fn open_once(db_path: &Path) -> std::result::Result<Self, rusqlite::Error> {
+        let conn = Connection::open(db_path)?;
+        // Wait for another process's write/DDL lock instead of failing
+        // immediately with SQLITE_BUSY.
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+        }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
         Ok(TxStore { conn })
