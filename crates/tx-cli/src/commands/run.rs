@@ -37,61 +37,72 @@ pub fn run(args: &RunArgs, json_out: bool) -> Result<i32> {
         write_stream(&mut std::io::stderr(), &outcome.stderr)?;
     }
 
-    // Inspect the net diff and whether concurrent host edits already conflict.
-    // Dry-run commit never mutates the host.
-    let inspection = commit::commit_transaction(tx_id, true, false)?;
-    let changes = inspection.would_apply;
-    let mut conflicts = inspection.conflicts;
-
     let clean_success = outcome.exit_code == 0;
+    let mut conflicts: Vec<String> = Vec::new();
 
-    let (status, exit_code) = if !clean_success || args.ephemeral {
+    // Fast paths before any host manifest walk: a failed or ephemeral run is
+    // aborted, and a clean run with no shadow changes has nothing to inspect
+    // or commit. Read-only inspection commands therefore pay no dry-run
+    // manifest diff.
+    let (status, exit_code, changes) = if !clean_success || args.ephemeral {
         abort::abort_transaction(tx_id)?;
-        ("aborted", outcome.exit_code)
-    } else if !conflicts.is_empty() {
-        // Never prompt or commit over concurrent host work.
-        ("conflict", 3)
-    } else if args.auto_commit {
-        match commit::commit_transaction(tx_id, false, false)? {
-            committed if committed.exit_code == 0 => ("committed", 0),
-            conflict => {
-                conflicts = conflict.conflicts;
-                ("conflict", 3)
-            }
-        }
-    } else if changes.is_empty() {
+        (
+            "aborted",
+            outcome.exit_code,
+            outcome.receipt.changed_files.clone(),
+        )
+    } else if outcome.receipt.changed_files.is_empty() {
         // Nothing to commit: discard the empty shadow, keep the receipt.
         abort::abort_transaction(tx_id)?;
-        ("clean", 0)
-    } else if !json_out && std::io::stdin().is_terminal() {
-        let stats = DiffStats::from_changes(&changes);
-        let tier1 = tier1_warnings(&outcome.receipt);
-        print!(
-            "commit {} file(s) (added={} modified={} deleted={}, tier1={})? [y/N] ",
-            changes.len(),
-            stats.added,
-            stats.modified,
-            stats.deleted,
-            tier1
-        );
-        std::io::stdout().flush()?;
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        let answer = answer.trim().to_ascii_lowercase();
-        if matches!(answer.as_str(), "y" | "yes") {
+        ("clean", 0, Vec::new())
+    } else {
+        // Inspect the net diff and whether concurrent host edits already
+        // conflict. Dry-run commit never mutates the host.
+        let inspection = commit::commit_transaction(tx_id, true, false)?;
+        let changes = inspection.would_apply;
+        conflicts = inspection.conflicts;
+        if !conflicts.is_empty() {
+            // Never prompt or commit over concurrent host work; the
+            // transaction stays active for inspection or `tx abort`.
+            ("conflict", 3, changes)
+        } else if args.auto_commit {
             match commit::commit_transaction(tx_id, false, false)? {
-                committed if committed.exit_code == 0 => ("committed", 0),
+                committed if committed.exit_code == 0 => ("committed", 0, changes),
                 conflict => {
                     conflicts = conflict.conflicts;
-                    ("conflict", 3)
+                    ("conflict", 3, changes)
                 }
             }
+        } else if !json_out && std::io::stdin().is_terminal() {
+            let stats = DiffStats::from_changes(&changes);
+            let tier1 = tier1_warnings(&outcome.receipt);
+            print!(
+                "commit {} file(s) (added={} modified={} deleted={}, tier1={})? [y/N] ",
+                changes.len(),
+                stats.added,
+                stats.modified,
+                stats.deleted,
+                tier1
+            );
+            std::io::stdout().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            let answer = answer.trim().to_ascii_lowercase();
+            if matches!(answer.as_str(), "y" | "yes") {
+                match commit::commit_transaction(tx_id, false, false)? {
+                    committed if committed.exit_code == 0 => ("committed", 0, changes),
+                    conflict => {
+                        conflicts = conflict.conflicts;
+                        ("conflict", 3, changes)
+                    }
+                }
+            } else {
+                ("active", 0, changes)
+            }
         } else {
-            ("active", 0)
+            // Non-interactive without --auto-commit: leave the transaction active.
+            ("active", 0, changes)
         }
-    } else {
-        // Non-interactive without --auto-commit: leave the transaction active.
-        ("active", 0)
     };
 
     if json_out {

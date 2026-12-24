@@ -90,6 +90,17 @@ pub fn begin_transaction(
     std::fs::write(tx_dir.join("policy.yaml"), &policy_yaml)?;
 
     let excludes = policy.workspace.exclude_globs.clone();
+    // The manifest must not track `.git`, but the shadow must carry its own
+    // `.git` copy: without one, a git command run inside the shadow would
+    // walk up into the source repository's `.git` and could mutate it.
+    let tree_excludes: Vec<String> = excludes
+        .iter()
+        .filter(|glob| {
+            let pat = glob.trim_start_matches("./");
+            !(pat == ".git" || pat.starts_with(".git/"))
+        })
+        .cloned()
+        .collect();
     let max_bytes = Some(policy.workspace.max_file_bytes);
 
     // Capture the original workspace's manifest before any shadow exists.
@@ -108,7 +119,7 @@ pub fn begin_transaction(
         for name in auto_candidates(&source) {
             let candidate = backend_by_name(name)?;
             let _ = candidate.cleanup(&shadow);
-            match candidate.prepare(&source, &shadow, &excludes) {
+            match candidate.prepare(&source, &shadow, &tree_excludes) {
                 Ok(()) => {
                     chosen = Some(candidate);
                     break;
@@ -125,7 +136,7 @@ pub fn begin_transaction(
     } else {
         let candidate = backend_by_name(backend_name)?;
         let _ = candidate.cleanup(&shadow);
-        candidate.prepare(&source, &shadow, &excludes)?;
+        candidate.prepare(&source, &shadow, &tree_excludes)?;
         candidate
     };
 
@@ -133,7 +144,7 @@ pub fn begin_transaction(
     // snapshot. Overlay restores by clearing its upper layer; worktree
     // restores from HEAD.
     if matches!(backend.name(), "copy" | "apfs") {
-        backend.prepare(&source, &tx_dir.join("base"), &excludes)?;
+        backend.prepare(&source, &tx_dir.join("base"), &tree_excludes)?;
     }
 
     store.insert_transaction(
