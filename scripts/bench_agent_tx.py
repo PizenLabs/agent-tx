@@ -43,6 +43,11 @@ GOLDEN_VECTOR = (
     "5b7bf19312e7f97477269f66133b110d370923686e13b3d6512de4d3be57064b"
 )
 
+
+def path_label(path: str) -> str:
+    """Basename only: published reports must never embed absolute host paths."""
+    return Path(path).name
+
 POLICY_TEMPLATE = """schema_version: 1
 workspace:
   max_file_bytes: 10485760
@@ -1098,10 +1103,10 @@ def summarize(
     return {
         "schema_version": 1,
         "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "repo": str(cfg.repo),
+        "repo": path_label(str(cfg.repo)),
         "repo_name": cfg.name,
         "git_head": git_head(cfg.repo),
-        "tx_bin": cfg.bin,
+        "tx_bin": path_label(cfg.bin),
         "tx_version": tx_version,
         "host": {
             "platform": platform.platform(),

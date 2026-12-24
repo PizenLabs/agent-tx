@@ -695,6 +695,9 @@ hard gates:
 Run it against `target/release/tx`; `overlay` results are always labelled
 experimental/untested unless the harness actually executes on Linux.
 
+Reports record the source repository and `tx` binary by basename only, so no
+absolute host paths are written.
+
 ---
 
 ## Contributing
