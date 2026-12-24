@@ -16,7 +16,12 @@ use crate::RunArgs;
 
 pub fn run(args: &RunArgs, json_out: bool) -> Result<i32> {
     let cwd = std::env::current_dir().context("reading cwd")?;
-    let began = begin::begin_transaction(&cwd, args.policy.as_deref(), &args.backend)?;
+    let began = begin::begin_transaction(
+        &cwd,
+        args.policy.as_deref(),
+        &args.backend,
+        args.timeout_sec,
+    )?;
     let tx_id = began.tx_id.as_str();
 
     let outcome = match exec::execute(tx_id, None, &args.command) {
