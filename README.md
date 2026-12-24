@@ -183,6 +183,26 @@ tx run: tx-20261224-00 exit=0 status=committed files added=1 modified=1 deleted=
 stdout, with no begin/commit prose mixed in. Child logs remain at the
 receipt’s `stdout_path` / `stderr_path`. Use the process exit code for
 transaction outcome (`0` ok, `2` blocked, `3` conflict, `4` timeout).
+`--timeout-sec <N>` overrides the snapshotted policy timeout for that single
+run (used by `ohgo` to map its per-shell-call timeout into `tx`’s supervisor).
+
+**Wiring `ohgo`:** enable the opt-in integration in `~/.ohgo/settings.json`:
+
+```json
+{
+  "agentTx": {
+    "enabled": true,
+    "binary": "/Users/you/.local/bin/tx",
+    "backend": "auto"
+  }
+}
+```
+
+`ohgo` runs its foreground shell commands, background jobs, and shell escapes
+through `tx run --json` (ephemeral under read-only authority), decodes the
+receipt, reads the captured logs, and records the receipt metadata in the
+tool result. Environment overrides: `OHGO_AGENT_TX=1`, `OHGO_TX_BIN`,
+`OHGO_TX_POLICY`, `OHGO_TX_BACKEND`.
 
 _Interactive commit prompt:_ `tx run` only prompts when stdin is a TTY, the
 command succeeded with workspace changes, and no conflicts exist. Without a
