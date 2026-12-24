@@ -70,6 +70,10 @@ struct RunArgs {
     #[arg(long, value_name = "BACKEND", default_value = "auto")]
     backend: String,
 
+    /// Override the policy timeout for this run, in seconds.
+    #[arg(long, value_name = "SECONDS")]
+    timeout_sec: Option<u64>,
+
     /// The command to run. Everything after `--` is taken verbatim.
     #[arg(
         value_name = "CMD",
