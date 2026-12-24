@@ -1,11 +1,11 @@
 //! `policy.yaml` model and the built-in default policy.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const POLICY_SCHEMA_VERSION: u32 = 1;
 
 /// The full policy document.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Policy {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
@@ -23,7 +23,7 @@ fn default_schema_version() -> u32 {
     POLICY_SCHEMA_VERSION
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct WorkspacePolicy {
     #[serde(default = "default_max_file_bytes")]
     pub max_file_bytes: u64,
@@ -35,7 +35,7 @@ fn default_max_file_bytes() -> u64 {
     10 * 1024 * 1024
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct EnvPolicy {
     #[serde(default)]
     pub scrub_prefixes: Vec<String>,
@@ -43,7 +43,7 @@ pub struct EnvPolicy {
     pub allow_keys: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RulesPolicy {
     #[serde(default)]
     pub tier2_patterns: Vec<String>,
@@ -51,7 +51,7 @@ pub struct RulesPolicy {
     pub tier1_patterns: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LimitsPolicy {
     #[serde(default = "default_timeout")]
     pub timeout_sec: u64,
@@ -94,6 +94,11 @@ impl Policy {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
         let yaml = std::fs::read_to_string(path)?;
         Self::parse(&yaml)
+    }
+
+    /// Serialize a policy snapshot back to YAML.
+    pub fn to_yaml(&self) -> anyhow::Result<String> {
+        Ok(serde_yaml::to_string(self)?)
     }
 }
 
