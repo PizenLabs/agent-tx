@@ -69,6 +69,8 @@ jobs:
         with:
           name: ${{ matrix.archive }}
           path: ${{ matrix.archive }}
+          # Rerun attempts reuse the same names; v4+ rejects duplicates.
+          overwrite: true
 
   publish:
     name: publish to crates.io
