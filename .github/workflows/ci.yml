@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Avoid piling up queued runs (and macOS runner demand) on rapid pushes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -37,7 +42,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Pin explicitly; macos-latest is arm64, whose hosted pool is currently
+        # capacity-constrained and cancels unacquired jobs after ~15 minutes.
+        os: [ubuntu-latest, macos-26-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
