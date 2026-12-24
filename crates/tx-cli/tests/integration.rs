@@ -1,0 +1,430 @@
+//! End-to-end integration tests driving the built `tx` binary.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use serde_json::Value;
+
+const BIN: &str = env!("CARGO_BIN_EXE_tx");
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_in(dir: &Path, args: &[&str]) -> Out {
+    run_in_env(dir, args, &[])
+}
+
+fn run_in_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Out {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args).current_dir(dir);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("failed to run tx");
+    Out {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+    }
+}
+
+fn begin(dir: &Path, backend: &str) -> String {
+    let o = run_in(dir, &["begin", ".", "--backend", backend, "--json"]);
+    assert_eq!(o.code, 0, "begin failed: {}\n{}", o.stderr, o.stdout);
+    let v: Value = serde_json::from_str(&o.stdout).expect("begin emitted invalid json");
+    v["tx_id"].as_str().unwrap().to_string()
+}
+
+fn shadow(dir: &Path, tx_id: &str) -> PathBuf {
+    dir.join(".agent-tx").join(tx_id).join("shadow")
+}
+
+fn write(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, content).unwrap();
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+fn temp_workspace() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("src/a.txt"), "hello\n");
+    write(&dir.path().join("src/sub/b.txt"), "world\n");
+    dir
+}
+
+// ───────────────────────── Phase 1 gate ─────────────────────────
+
+#[test]
+fn copy_backend_isolates_writes_and_deletes() {
+    let dir = temp_workspace();
+    let tx_id = begin(dir.path(), "copy");
+    let sh = shadow(dir.path(), &tx_id);
+
+    // Mutate the shadow: modify a file, delete another.
+    write(&sh.join("src/a.txt"), "modified-in-shadow\n");
+    std::fs::remove_file(sh.join("src/sub/b.txt")).unwrap();
+
+    // The original workspace must be untouched.
+    assert_eq!(read(&dir.path().join("src/a.txt")), "hello\n");
+    assert_eq!(read(&dir.path().join("src/sub/b.txt")), "world\n");
+}
+
+#[test]
+fn auto_backend_begins_and_isolates() {
+    let dir = temp_workspace();
+    let o = run_in(dir.path(), &["begin", ".", "--backend", "auto", "--json"]);
+    assert_eq!(o.code, 0, "auto begin failed: {}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    let tx_id = v["tx_id"].as_str().unwrap();
+    assert!(v["backend"].as_str().unwrap() != "");
+
+    let sh = shadow(dir.path(), tx_id);
+    write(&sh.join("src/a.txt"), "changed\n");
+    assert_eq!(read(&dir.path().join("src/a.txt")), "hello\n");
+}
+
+// ───────────────────────── Phase 2 gate ─────────────────────────
+
+#[test]
+fn timeout_kills_child_and_exits_4() {
+    let dir = temp_workspace();
+    let policy = dir.path().join("policy.yaml");
+    write(
+        &policy,
+        "schema_version: 1\nworkspace:\n  max_file_bytes: 10485760\n  exclude_globs: [\".git/**\", \".agent-tx/**\"]\nenv:\n  scrub_prefixes: []\n  allow_keys: [\"PATH\", \"HOME\"]\nrules:\n  tier2_patterns: [\"git push\"]\n  tier1_patterns: []\nlimits:\n  timeout_sec: 1\n  max_output_bytes: 1048576\n",
+    );
+    let o0 = run_in(
+        dir.path(),
+        &[
+            "begin",
+            ".",
+            "--backend",
+            "copy",
+            "--policy",
+            "policy.yaml",
+            "--json",
+        ],
+    );
+    assert_eq!(o0.code, 0, "begin failed: {}", o0.stderr);
+    let tx_id: Value = serde_json::from_str(&o0.stdout).unwrap();
+
+    let started = Instant::now();
+    let o = run_in(
+        dir.path(),
+        &[
+            "exec",
+            tx_id["tx_id"].as_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            "echo started; sleep 30",
+        ],
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        o.code, 4,
+        "expected exit 4 on timeout, got {} ({})",
+        o.code, o.stderr
+    );
+    assert!(
+        elapsed.as_secs() < 15,
+        "timeout did not kill the child quickly ({elapsed:?})"
+    );
+
+    // The receipt must record the timeout.
+    let receipt_path = dir
+        .path()
+        .join(".agent-tx")
+        .join(tx_id["tx_id"].as_str().unwrap())
+        .join("receipts/001.json");
+    let r: Value = serde_json::from_str(&read(&receipt_path)).unwrap();
+    assert_eq!(r["timed_out"], Value::Bool(true));
+    assert_eq!(r["exit_code"], -1);
+}
+
+#[test]
+fn secrets_are_scrubbed_and_allow_keys_survive() {
+    let dir = temp_workspace();
+    let tx_id = begin(dir.path(), "copy");
+
+    // A scrubbed prefix must not reach the child.
+    let o = run_in_env(
+        dir.path(),
+        &[
+            "exec",
+            &tx_id,
+            "--",
+            "sh",
+            "-c",
+            "printf '%s' \"$AWS_SECRET_ACCESS_KEY\"",
+        ],
+        &[("AWS_SECRET_ACCESS_KEY", "supersecret")],
+    );
+    assert_eq!(o.code, 0, "exec failed: {}", o.stderr);
+    let stdout_log = dir
+        .path()
+        .join(".agent-tx")
+        .join(&tx_id)
+        .join("receipts/001.stdout.log");
+    assert!(
+        !read(&stdout_log).contains("supersecret"),
+        "secret leaked into child stdout"
+    );
+
+    // An allow-listed key (PATH) must survive.
+    let o2 = run_in(
+        dir.path(),
+        &["exec", &tx_id, "--", "sh", "-c", "echo \"$PATH\""],
+    );
+    assert_eq!(o2.code, 0, "exec failed: {}", o2.stderr);
+    let stdout_log2 = dir
+        .path()
+        .join(".agent-tx")
+        .join(&tx_id)
+        .join("receipts/002.stdout.log");
+    assert!(read(&stdout_log2).trim().contains('/'), "PATH was scrubbed");
+}
+
+// ───────────────────────── Phase 3 gate ─────────────────────────
+
+#[test]
+fn tier2_blocked_without_token_and_escalates_with_token() {
+    let dir = temp_workspace();
+    let tx_id = begin(dir.path(), "copy");
+
+    // Without approval: blocked, exit 2, nothing executed.
+    let o = run_in(
+        dir.path(),
+        &["exec", &tx_id, "--", "git", "push", "origin", "main"],
+    );
+    assert_eq!(o.code, 2, "expected exit 2 (policy block), got {}", o.code);
+    let receipt = dir
+        .path()
+        .join(".agent-tx")
+        .join(&tx_id)
+        .join("receipts/001.json");
+    let r: Value = serde_json::from_str(&read(&receipt)).unwrap();
+    assert_eq!(r["decision"], "blocked");
+    assert_eq!(r["risk_tier"], "tier2");
+
+    // With a valid token: escalated (attempted execution, so not exit 2).
+    let token = tx_core::sha256_hex(format!("{tx_id}git push origin main").as_bytes());
+    let o2 = run_in(
+        dir.path(),
+        &[
+            "exec",
+            &tx_id,
+            "--approve",
+            &token,
+            "--",
+            "git",
+            "push",
+            "origin",
+            "main",
+        ],
+    );
+    assert_ne!(o2.code, 2, "valid approve token must not be blocked");
+    let receipt2 = dir
+        .path()
+        .join(".agent-tx")
+        .join(&tx_id)
+        .join("receipts/002.json");
+    let r2: Value = serde_json::from_str(&read(&receipt2)).unwrap();
+    assert_eq!(r2["decision"], "escalate");
+
+    // A wrong token is still blocked.
+    let o3 = run_in(
+        dir.path(),
+        &["exec", &tx_id, "--approve", "deadbeef", "--", "git", "push"],
+    );
+    assert_eq!(o3.code, 2);
+}
+
+#[test]
+fn tier1_deferred_commands_run_and_are_flagged() {
+    let dir = temp_workspace();
+    let policy = dir.path().join("policy.yaml");
+    write(
+        &policy,
+        "schema_version: 1\nworkspace:\n  max_file_bytes: 10485760\n  exclude_globs: [\".git/**\", \".agent-tx/**\"]\nenv:\n  scrub_prefixes: []\n  allow_keys: [\"PATH\"]\nrules:\n  tier2_patterns: [\"git push\"]\n  tier1_patterns: [\"echo\"]\nlimits:\n  timeout_sec: 60\n  max_output_bytes: 1048576\n",
+    );
+    let o = run_in(
+        dir.path(),
+        &[
+            "begin",
+            ".",
+            "--backend",
+            "copy",
+            "--policy",
+            "policy.yaml",
+            "--json",
+        ],
+    );
+    assert_eq!(o.code, 0, "begin failed: {}", o.stderr);
+    let tx_id: Value = serde_json::from_str(&o.stdout).unwrap();
+
+    let o2 = run_in(
+        dir.path(),
+        &[
+            "exec",
+            tx_id["tx_id"].as_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            "echo deferred-ok",
+        ],
+    );
+    assert_eq!(o2.code, 0, "tier1 should still execute: {}", o2.stderr);
+    let receipt = dir
+        .path()
+        .join(".agent-tx")
+        .join(tx_id["tx_id"].as_str().unwrap())
+        .join("receipts/001.json");
+    let r: Value = serde_json::from_str(&read(&receipt)).unwrap();
+    assert_eq!(r["risk_tier"], "tier1");
+    assert_eq!(r["decision"], "defer");
+}
+
+#[test]
+fn rollback_restores_checkpoint_and_base() {
+    let dir = temp_workspace();
+    let tx_id = begin(dir.path(), "copy");
+    let sh = shadow(dir.path(), &tx_id);
+
+    // v1 -> append v2 (checkpoint cp-001) -> append v3.
+    let _ = run_in(
+        dir.path(),
+        &["exec", &tx_id, "--", "sh", "-c", "echo v2 >> src/a.txt"],
+    );
+    assert_eq!(read(&sh.join("src/a.txt")), "hello\nv2\n");
+
+    let cp = run_in(dir.path(), &["checkpoint", &tx_id, "--json"]);
+    assert_eq!(cp.code, 0, "checkpoint failed: {}", cp.stderr);
+    let cp_id: Value = serde_json::from_str(&cp.stdout).unwrap();
+    let cp_id = cp_id["checkpoint_id"].as_str().unwrap().to_string();
+
+    let _ = run_in(
+        dir.path(),
+        &["exec", &tx_id, "--", "sh", "-c", "echo v3 >> src/a.txt"],
+    );
+    assert_eq!(read(&sh.join("src/a.txt")), "hello\nv2\nv3\n");
+
+    // Rollback to the checkpoint.
+    let o = run_in(dir.path(), &["rollback", &tx_id, "--to", &cp_id]);
+    assert_eq!(o.code, 0, "rollback to checkpoint failed: {}", o.stderr);
+    assert_eq!(read(&sh.join("src/a.txt")), "hello\nv2\n");
+
+    // Rollback to base.
+    let o2 = run_in(dir.path(), &["rollback", &tx_id, "--to", "base"]);
+    assert_eq!(o2.code, 0, "rollback to base failed: {}", o2.stderr);
+    assert_eq!(read(&sh.join("src/a.txt")), "hello\n");
+}
+
+// ───────────────────────── Phase 4 gate ─────────────────────────
+
+#[test]
+fn commit_refuses_conflict_and_force_overwrites() {
+    let dir = temp_workspace();
+    let tx_id = begin(dir.path(), "copy");
+
+    // Shadow edits a.txt.
+    let _ = run_in(
+        dir.path(),
+        &["exec", &tx_id, "--", "sh", "-c", "echo shadow >> src/a.txt"],
+    );
+    // Host edits the same file concurrently.
+    write(&dir.path().join("src/a.txt"), "hello\nhost\n");
+
+    let o = run_in(dir.path(), &["commit", &tx_id]);
+    assert_eq!(
+        o.code, 3,
+        "expected conflict exit 3, got {} ({})",
+        o.code, o.stderr
+    );
+    // No data loss: the host change is preserved.
+    assert_eq!(read(&dir.path().join("src/a.txt")), "hello\nhost\n");
+
+    // Force overwrites host with shadow.
+    let o2 = run_in(dir.path(), &["commit", &tx_id, "--force"]);
+    assert_eq!(o2.code, 0, "force commit failed: {}", o2.stderr);
+    assert_eq!(read(&dir.path().join("src/a.txt")), "hello\nshadow\n");
+}
+
+#[test]
+fn commit_applies_clean_changes_and_updates_status() {
+    let dir = temp_workspace();
+    let tx_id = begin(dir.path(), "copy");
+
+    let _ = run_in(
+        dir.path(),
+        &["exec", &tx_id, "--", "sh", "-c", "echo extra >> src/a.txt"],
+    );
+
+    let o = run_in(dir.path(), &["commit", &tx_id]);
+    assert_eq!(o.code, 0, "commit failed: {}", o.stderr);
+    assert_eq!(read(&dir.path().join("src/a.txt")), "hello\nextra\n");
+
+    // Status reflects committed.
+    let s = run_in(dir.path(), &["status", &tx_id, "--json"]);
+    let v: Value = serde_json::from_str(&s.stdout).unwrap();
+    assert_eq!(v["status"], "committed");
+}
+
+#[test]
+fn worktree_backend_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["config", "user.name", "t"]);
+    write(&dir.path().join("a.txt"), "v1\n");
+    git(&["add", "a.txt"]);
+    git(&["commit", "-qm", "init"]);
+
+    let tx_id = begin(dir.path(), "worktree");
+    let sh = shadow(dir.path(), &tx_id);
+
+    let _ = run_in(
+        dir.path(),
+        &["exec", &tx_id, "--", "sh", "-c", "echo v2 >> a.txt"],
+    );
+    assert_eq!(read(&sh.join("a.txt")), "v1\nv2\n");
+    assert_eq!(read(&dir.path().join("a.txt")), "v1\n");
+
+    // Rollback to base restores the HEAD content (not the host tree).
+    let o = run_in(dir.path(), &["rollback", &tx_id, "--to", "base"]);
+    assert_eq!(o.code, 0, "worktree rollback failed: {}", o.stderr);
+    assert_eq!(read(&sh.join("a.txt")), "v1\n");
+
+    // Re-apply and commit back to the host.
+    let _ = run_in(
+        dir.path(),
+        &["exec", &tx_id, "--", "sh", "-c", "echo v2 >> a.txt"],
+    );
+    let c = run_in(dir.path(), &["commit", &tx_id]);
+    assert_eq!(c.code, 0, "worktree commit failed: {}", c.stderr);
+    assert_eq!(read(&dir.path().join("a.txt")), "v1\nv2\n");
+}
