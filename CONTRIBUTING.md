@@ -39,6 +39,21 @@ cargo fmt --all -- --check
 - Run `cargo clippy --all-targets -- -D warnings` and `cargo fmt` before
   opening a PR, or run `make check` (lint + test, what CI runs).
 
+## Releasing
+
+Cut releases from `main` with a clean working tree:
+
+```sh
+./scripts/release.sh patch   # or minor, major, or an explicit X.Y.Z
+```
+
+The script bumps the workspace version and internal dependency versions,
+updates `Cargo.lock`, commits, creates an annotated `vX.Y.Z` tag, and pushes
+the branch and tag atomically. Pushing the tag triggers
+`.github/workflows/release.yml`, which verifies the tag matches the workspace
+version, publishes the crates to crates.io, and creates the GitHub release.
+The repository secret `CARGO_REGISTRY_TOKEN` must be configured.
+
 ## License
 
 By contributing, you agree that your contributions are licensed under the
