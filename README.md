@@ -61,13 +61,25 @@ own concurrent edits. `agent-tx` makes that impossible by construction:
 
 ## Install
 
-From a checkout:
+Use the installer to fetch a prebuilt release binary:
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/PizenLabs/agent-tx/main/install.sh | sh
+```
+
+Or from a checkout (builds with Cargo):
+
+```sh
+./install.sh --from-source
+# or
 cargo install --path crates/tx-cli
-# or build without installing:
 cargo build --release        # binary at target/release/tx
 ```
+
+`install.sh` (and `make install`) install `tx` plus an `agent-tx` symlink
+into `$HOME/.local/bin` by default; override with `--dir <path>` (or
+`INSTALL_DIR` / `PREFIX`). `install.sh` pins a release with `--version v0.1.0`
+and falls back to a source build when run inside a checkout.
 
 ---
 
@@ -353,6 +365,18 @@ cargo build
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
+```
+
+Or use the `Makefile`:
+
+```sh
+make help          # list targets
+make build         # debug build
+make release       # optimized build
+make test          # run the suite
+make lint          # fmt-check + clippy (-D warnings)
+make check         # lint + test (what CI runs)
+make install       # install tx to /usr/local/bin (override PREFIX=...)
 ```
 
 Tests cover the four delivery gates: shadow isolation, timeout + env scrubbing,
