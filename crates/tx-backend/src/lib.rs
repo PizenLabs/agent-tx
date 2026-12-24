@@ -67,7 +67,14 @@ pub fn backend_by_name(name: &str) -> Result<Box<dyn WorkspaceBackend>> {
 /// privileges) falls through cleanly.
 pub fn auto_candidates(source: &Path) -> Vec<&'static str> {
     if cfg!(target_os = "macos") {
-        return vec!["apfs", "copy"];
+        // APFS CoW is the fast path. A clean git checkout gets the worktree
+        // fallback (which carries a real `.git`) before the plain copy.
+        let mut v = vec!["apfs"];
+        if WorktreeBackend::is_clean_repo(source) {
+            v.push("worktree");
+        }
+        v.push("copy");
+        return v;
     }
     if cfg!(target_os = "linux") {
         let mut v = vec!["overlay"];
