@@ -2,10 +2,14 @@
 
 **The transaction, receipt, and safety boundary underneath coding agents.**
 
-`agent-tx` is not a CLI you should type all day. It is the layer that an agent
-runtime (`ohgo`, Claude Code, Codex, a CI harness, or a thin wrapper script)
-calls between *“the agent wants to run this”* and *“the result is allowed to
-land in the real workspace.”*
+[![CI](https://github.com/PizenLabs/agent-tx/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/PizenLabs/agent-tx/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](Cargo.toml)
+[![Latest release](https://img.shields.io/github/v/release/PizenLabs/agent-tx?sort=semver)](https://github.com/PizenLabs/agent-tx/releases)
+
+`agent-tx` is a layer that an agent runtime (`ohgo`, Claude Code, Codex, a CI
+harness, or a thin wrapper script) calls between *“the agent wants to run this”*
+and *“the result is allowed to land in the real workspace.”*
 
 Every agent command runs in an isolated shadow workspace, risky actions are
 gated by a deterministic policy, and every execution produces a machine-readable
@@ -15,9 +19,32 @@ explicit commit, which refuses concurrent conflicts unless forced.
 No VM. No Docker. No LLM in the loop. Decisions are policy patterns, SHA-256
 hashes, exit codes, and an explicit approval token.
 
----
+## Contents
 
-## Why `agent-tx`?
+- [Why agent-tx?](#why-agent-tx)
+- [Installation](#installation)
+- [Quick start](#quick-start)
+- [Usage](#usage)
+  - [Low-level commands](#low-level-commands)
+  - [JSON output](#json-output)
+  - [Exit codes](#exit-codes)
+  - [Receipts](#receipts)
+- [Policy](#policy)
+  - [Risk tiers](#risk-tiers)
+  - [Approval token](#approval-token)
+  - [Environment scrubbing](#environment-scrubbing)
+  - [Workspace snapshot & exclusions](#workspace-snapshot--exclusions)
+- [Backends](#backends)
+- [Integrations](#integrations)
+- [Architecture](#architecture)
+- [Storage](#storage)
+- [Scope & non-goals](#scope--non-goals)
+- [Development](#development)
+- [Contributing](#contributing)
+- [Security](#security)
+- [License](#license)
+
+## Why agent-tx?
 
 ### vs. running agents directly on the host
 
@@ -53,76 +80,20 @@ awkward file sync, and duplicate copies of a large repository.
 compilers, package caches, and tool versions. A repair loop is a checkpoint
 plus a rollback, not a container restart.
 
----
+### Where it helps
 
-## Where it is actually useful for agents
+| Use case | What `agent-tx` provides |
+|---|---|
+| **Control planes & claim auditing** (`ohgo`) | Receipts record argv, `exit_code`, `timed_out`, `duration_ms`, policy `decision`, and per-file SHA-256 changes. A fantasized “all tests pass” claim cannot survive a receipt with `"exit_code": 1`. |
+| **Cheap repair loops** | Edit → checkpoint → test fails → rollback → retry. On APFS this is a snapshot/restore, with representative rollbacks in the ~85–172 ms range and exact manifest hash parity. |
+| **Parallel human + agent work** | You keep editing on the host while an agent works in its shadow. If you both touch a file, `tx commit` exits `3` and leaves your host bytes untouched. |
+| **Headless PR / eval grading & CI** | Run an untrusted patch in shadow, export the receipt and diff bundle, and discard the shadow with `tx abort` or `tx run --ephemeral`. No host mutation, no live shadow left behind. |
+| **Secret & runaway hygiene** | The child environment is scrubbed of configured prefixes (`AWS_*`, `OPENAI_*`, `ANTHROPIC_*`, `GITHUB_TOKEN`, …). Commands run in their own process group; a timeout SIGKILLs the whole group (exit `4`), including grandchildren. |
 
-### 1. Control planes & claim auditing (`ohgo`)
+## Installation
 
-The receipt (`receipts/<seq>.json`, `schema_version: 1`) records the executed
-argv, `exit_code`, `timed_out`, `duration_ms`, policy `decision`, and per-file
-`sha256_before` / `sha256_after` changes. `ohgo` can consume the receipt
-contract directly instead of parsing agent prose or regex-guessing whether
-tests passed. A fantasized “all tests pass” claim cannot survive a receipt
-with `"exit_code": 1`.
-
-### 2. Cheap repair loops
-
-Agent edits code → checkpoint → build or test fails → rollback → try again.
-On APFS this is a snapshot/restore rather than `git reset --hard` plus
-untracked-file cleanup; representative rollbacks land in the ~85–172 ms
-range for the repositories in the benchmark harness, with exact manifest
-verification that the restored hashes match the checkpoint.
-
-### 3. Parallel human + agent work
-
-You keep editing files on the host while an agent works in its shadow. If you
-both touch the same file, `tx commit` exits `3` and leaves your host bytes
-untouched. Nothing is overwritten silently; the agent can re-read or abandon
-the transaction.
-
-### 4. Headless PR / eval grading & CI
-
-Run an untrusted patch or candidate solution in shadow, export the receipt
-and diff bundle, and discard the shadow with `tx abort` (or
-`tx run --ephemeral`). No host mutation, no live shadow left behind, and a
-durable record of the exact command and exit code that graded the patch
-(receipts under `.agent-tx/` are retained for audit).
-
-### 5. Secret & runaway hygiene
-
-The child environment is scrubbed of configured prefixes (`AWS_*`,
-`OPENAI_*`, `ANTHROPIC_*`, `GITHUB_TOKEN`, …) before execution. Commands run
-in their own process group; a timeout SIGKILLs the whole group (exit `4`),
-including grandchildren, and per-stream output caps keep noisy children from
-deadlocking on a full pipe.
-
----
-
-## Honest non-goals
-
-- **Not a kernel sandbox against malicious approved commands.** Once a
-  command is allowed or explicitly approved, it runs as your user on your
-  kernel in the shadow directory. It can still make network calls, read
-  absolute host paths, or exhaust resources up to policy limits. If you must
-  contain actively hostile code, use a VM or container. `agent-tx` is a
-  transaction, policy, and evidence boundary for agents you are already able
-  to run on your machine.
-- **Not an LLM, planner, or auto-fixer.** It never decides what the agent
-  should do; it only makes execution and evidence deterministic.
-- **Not a replacement for git history.** Checkpoints and commits are
-  workspace snapshots, not branches or a replacement for version control.
-- **`overlay` is experimental and not covered by the test suite.** It only
-  works on a Linux host with mount privileges and is not claimed as passing
-  unless actually executed on Linux. `apfs`, `worktree`, and `copy` are the
-  covered backends.
-
----
-
-## Requirements & install
-
-- Rust **1.89+** (source builds)
-- macOS or Linux (Unix process groups and advisory file locking)
+**Requirements:** Rust **1.89+** (source builds) and macOS or Linux (Unix
+process groups and advisory file locking).
 
 Install a prebuilt release:
 
@@ -130,7 +101,7 @@ Install a prebuilt release:
 curl -fsSL https://raw.githubusercontent.com/PizenLabs/agent-tx/main/install.sh | sh
 ```
 
-Or from a checkout:
+Or build from a checkout:
 
 ```sh
 ./install.sh --from-source
@@ -143,9 +114,7 @@ cargo build --release        # binary at target/release/tx
 `$HOME/.local/bin` by default; override with `--dir <path>` or
 `INSTALL_DIR` / `PREFIX`. Pin a release with `--version v0.1.0`.
 
----
-
-## Fast start: the single-shot workflow
+## Quick start
 
 You do not need to drive the nine low-level commands from a shell. Point
 `tx run` at the command an agent would execute:
@@ -163,24 +132,12 @@ $ tx run --auto-commit -- sh -c 'cargo fmt && cargo test'
 $ tx run --ephemeral --json -- ./grade_candidate.sh > receipt.json
 ```
 
-`tx run` options:
-
-| Option | Effect |
-|---|---|
-| `--auto-commit` | On clean success with no conflict, commit instead of prompting. |
-| `--ephemeral` | Abort after execution even on clean success; the host is never mutated. |
-| `--policy <file>` | Snapshot this `policy.yaml` for the run. |
-| `--backend <name>` | `auto` (default), `apfs`, `overlay`, `worktree`, or `copy`. |
-| `--timeout-sec <N>` | Override the policy timeout for this run only (`N` is clamped to at least `1`). |
-| `--json` | Emit only the receipt JSON on stdout; child output and summary are not echoed. |
-
 What `tx run` does:
 
 1. `begin` — snapshots the host manifest and creates a shadow workspace.
 2. `exec` — classifies, scrubs the environment, runs the command, writes the
    receipt and logs.
-3. Prints one impact line (or emits the exact receipt with `--json`). `status`
-   is one of `committed`, `aborted`, `clean`, `conflict`, or `active`:
+3. Prints one impact line (or emits the exact receipt with `--json`):
 
 ```text
 tx run: tx-20261224-00 exit=0 status=committed files added=1 modified=1 deleted=0 tier1=1 blocked=no timeout=no conflict=no
@@ -194,6 +151,26 @@ tx run: tx-20261224-00 exit=0 status=committed files added=1 modified=1 deleted=
    without touching the host; `--auto-commit` commits only when clean and
    conflict-free.
 
+`tx run` options:
+
+| Option | Effect |
+|---|---|
+| `--auto-commit` | On clean success with no conflict, commit instead of prompting. |
+| `--ephemeral` | Abort after execution even on clean success; the host is never mutated. |
+| `--policy <file>` | Snapshot this `policy.yaml` for the run. |
+| `--backend <name>` | `auto` (default), `apfs`, `overlay`, `worktree`, or `copy`. |
+| `--timeout-sec <N>` | Override the policy timeout for this run only (`N` is clamped to at least `1`). |
+| `--json` | Emit only the receipt JSON on stdout; child output and summary are not echoed. |
+
+`status` is one of `committed`, `aborted`, `clean`, `conflict`, or `active`.
+
+**Interactive prompt:** when there are changes and no conflict, `tx run`
+prompts only if stdin is a TTY and `--json` is not set. Only `y`/`yes`
+commits; any other answer leaves the transaction active (`status=active`, exit
+`0`). Without a TTY and without `--auto-commit` / `--ephemeral`, the
+transaction is also left active. `tx run` never auto-approves tier-2 commands;
+use the low-level workflow for explicit escalation.
+
 **Machine consumers (`ohgo`, CI):** `tx run --json` prints exactly the
 receipt (`schema_version: 1`) object from the executed command on stdout and
 does not echo child stdout/stderr. Child logs remain at the receipt’s
@@ -203,53 +180,21 @@ conflict, `4` timeout, or the child’s own non-zero exit code propagated
 unchanged. A conflict leaves the transaction active and is not encoded inside
 the receipt, so inspect `tx status <tx-id>` or
 `tx commit <tx-id> --dry-run --json` before deciding what to do.
-`--timeout-sec <N>` overrides the snapshotted policy timeout for that single
-run (used by `ohgo` to map its per-shell-call timeout into `tx`’s supervisor).
 
-**Wiring `ohgo`:** enable the opt-in integration in `~/.ohgo/settings.json`:
-
-```json
-{
-  "agentTx": {
-    "enabled": true,
-    "binary": "/Users/you/.local/bin/tx",
-    "backend": "auto",
-    "mode": "auto",
-    "autoApply": false
-  }
-}
-```
-
-`ohgo` runs its foreground shell commands, background jobs, and shell escapes
-through `tx run --json` (ephemeral under read-only authority), decodes the
-receipt, reads the captured logs, and records the receipt metadata in the
-tool result. `mode: "auto"` falls back to the native shell when `tx` is missing;
-`mode: "strict"` fails closed. `autoApply` defaults to `false`, leaving BUILD
-changes in an active transaction for explicit `tx commit <tx-id>` gating.
-Environment overrides: `OHGO_AGENT_TX=1|0`, `OHGO_AGENT_TX_MODE`,
-`OHGO_TX_AUTO_APPLY`, `OHGO_TX_BIN`, `OHGO_TX_POLICY`, `OHGO_TX_BACKEND`.
-
-_Interactive commit prompt:_ When there are changes and no conflict, `tx run`
-prompts only if stdin is a TTY and `--json` is not set. Only `y`/`yes`
-commits; any other answer leaves the transaction active (`status=active`, exit
-`0`). Without a TTY and without `--auto-commit` / `--ephemeral`, the
-transaction is also left active. `tx run` never auto-approves tier-2 commands;
-use the low-level workflow for explicit escalation.
-
-### Try the three rescue scenarios
+### Try the rescue scenarios
 
 ```sh
 ./scripts/demo_value.sh
 ```
 
-It uses a throwaway directory and proves: concurrent host edits are refused
-with exit `3` and byte-for-byte preservation; secrets are scrubbed and a
-runaway grandchild is killed on timeout with exit `4`; and a destructive
+The demo uses a throwaway directory and proves: concurrent host edits are
+refused with exit `3` and byte-for-byte preservation; secrets are scrubbed and
+a runaway grandchild is killed on timeout with exit `4`; and a destructive
 failure is rolled back to a checkpoint with exact receipt hash parity.
 
----
+## Usage
 
-## Low-level commands (reference)
+### Low-level commands
 
 The nine primitive commands remain stable and scriptable; `tx run` is only a
 composition of them.
@@ -269,7 +214,7 @@ composition of them.
 `<tx-id>` is resolved against `./.agent-tx/`; it may also be a path to a
 transaction directory. `tx commit --dry-run` never mutates the host and exits
 `0` even when it reports conflicts; a real `tx commit` exits `3` on conflict.
-`tx status`'s `commands_executed` counts recorded receipts, including blocked
+`tx status`’s `commands_executed` counts recorded receipts, including blocked
 attempts.
 
 ```sh
@@ -298,14 +243,14 @@ blocked: tier2 command requires explicit approval
 # exit code 2 — nothing was executed
 ```
 
+### JSON output
+
 Add `--json` to any command for a single JSON object on stdout:
 
 ```sh
 $ tx status tx-20261224-00 --json
 {"tx_id":"tx-20261224-00","status":"active","backend":"apfs","commands_executed":1,"changed_files":1}
 ```
-
-### JSON output by command
 
 With `--json`, stdout contains exactly one compact JSON object (errors go to
 stderr). A known nonzero outcome still emits JSON before exiting, e.g. a
@@ -315,7 +260,7 @@ with a conflict object.
 | Command | `--json` object |
 |---|---|
 | `tx begin` | `tx_id`, `backend`, `workspace`, `file_count` |
-| `tx run`, `tx exec`, `tx receipt` | the receipt object (`schema_version: 1`, see Receipts) |
+| `tx run`, `tx exec`, `tx receipt` | the receipt object (`schema_version: 1`, see [Receipts](#receipts)) |
 | `tx checkpoint` | `tx_id`, `checkpoint_id`, `name`, `file_count` |
 | `tx rollback` | `tx_id`, `rolled_back_to` |
 | `tx status` | `tx_id`, `status`, `backend`, `commands_executed`, `changed_files` |
@@ -327,9 +272,73 @@ with a conflict object.
 > Place `--json` **before** the `--` separator in `tx exec`; everything after
 > `--` is the command to run.
 
----
+### Exit codes
 
-## Policy (`policy.yaml`)
+`tx run` and the low-level commands share the same contract:
+
+| Code | Meaning |
+|---|---|
+| `0` | Success (or the child exited 0) |
+| `1` | Internal / runtime error |
+| `2` | Command blocked by the policy gate (tier 2 without approval) |
+| `3` | `tx commit` / `tx run` blocked by a conflict (host changed after `begin`) |
+| `4` | `tx exec` / `tx run` timed out |
+
+For `tx exec` and `tx run`, a child’s own non-zero exit code propagates
+unchanged (a signal death records `128 + signal` on Unix); the receipt is
+authoritative. On timeout the receipt records `exit_code: -1` and
+`timed_out: true`, while the CLI exits `4`.
+
+### Receipts
+
+Every `tx exec` writes `receipts/<seq>.json` plus captured logs:
+
+```json
+{
+  "schema_version": 1,
+  "tx_id": "tx-20261224-01",
+  "seq": 1,
+  "backend": "apfs",
+  "command": ["cargo", "test", "--workspace"],
+  "cwd_rel": ".",
+  "risk_tier": "tier0",
+  "decision": "allow",
+  "exit_code": 0,
+  "timed_out": false,
+  "duration_ms": 1420,
+  "changed_files": [
+    {
+      "path": "crates/tx-core/src/manifest.rs",
+      "op": "modify",
+      "sha256_before": "...",
+      "sha256_after": "..."
+    }
+  ],
+  "stdout_path": "receipts/001.stdout.log",
+  "stderr_path": "receipts/001.stderr.log",
+  "truncated": false
+}
+```
+
+- `risk_tier`: `tier0` | `tier1` | `tier2`
+- `decision`: `allow` | `defer` | `escalate` | `blocked`
+- `op`: `add` | `modify` | `delete`
+- `changed_files` is the net manifest diff across that single command
+  (`shadow_manifest` before vs after), not the cumulative transaction diff.
+  Use `tx diff` for the cumulative base-to-shadow comparison.
+- `stdout_path` / `stderr_path` are relative to the transaction directory.
+  They are non-empty for executed commands; a blocked (tier-2) command records
+  a receipt with `decision: "blocked"`, `exit_code: 2`, and empty log paths
+  (nothing was executed, so no log files are written).
+- `truncated` is `true` when either stream exceeded
+  `limits.max_output_bytes`; log files keep the first N bytes per stream while
+  the child continues to be drained.
+- A timed-out command records `timed_out: true` with `exit_code: -1`; the CLI
+  itself exits `4`. A child terminated by a signal records `128 + signal` as
+  `exit_code` on Unix.
+- Bump `schema_version` for any incompatible change — `ohgo` depends on it.
+
+## Policy
 
 Pass `--policy <file>` to `tx begin` / `tx run` to set the policy for that
 transaction. The file is snapshotted into the transaction, so `tx exec` is
@@ -413,7 +422,7 @@ for each argv element:
     u64_be(len(arg))  || arg
 ```
 
-`cwd_rel` is the receipt's `cwd_rel` value; `tx exec` currently always runs at
+`cwd_rel` is the receipt’s `cwd_rel` value; `tx exec` currently always runs at
 the shadow root, so it is `"."`. Every field is length-prefixed with a
 big-endian `u64` and argv carries an explicit `argc`, so split points and
 argument boundaries are unambiguous (the old naive concatenation allowed
@@ -436,7 +445,7 @@ func ApproveToken(txID, cwdRel string, command []string) string {
 	buf.WriteByte(0)
 	writeField(&buf, txID)
 	writeField(&buf, cwdRel)
-	_ = binary.Write(&buf, binary.BigEndian, uint64(len(command)))
+	_ = binary.Write(buf, binary.BigEndian, uint64(len(command)))
 	for _, arg := range command {
 		writeField(&buf, arg)
 	}
@@ -487,78 +496,6 @@ against symlink components on the host and staged before the first mutation.
 A concurrent host change is refused with exit `3`; failures while applying
 roll back already-applied files and return exit `1`.
 
----
-
-## Exit codes
-
-`tx run` and the low-level commands share the same contract:
-
-| Code | Meaning |
-|---|---|
-| `0` | Success (or the child exited 0) |
-| `1` | Internal / runtime error |
-| `2` | Command blocked by the policy gate (tier 2 without approval) |
-| `3` | `tx commit` / `tx run` blocked by a conflict (host changed after `begin`) |
-| `4` | `tx exec` / `tx run` timed out |
-
-For `tx exec` and `tx run`, a child’s own non-zero exit code propagates
-unchanged (a signal death records `128 + signal` on Unix); the receipt is
-authoritative. On timeout the receipt records `exit_code: -1` and
-`timed_out: true`, while the CLI exits `4`.
-
----
-
-## Receipts
-
-Every `tx exec` writes `receipts/<seq>.json` plus captured logs:
-
-```json
-{
-  "schema_version": 1,
-  "tx_id": "tx-20261224-01",
-  "seq": 1,
-  "backend": "apfs",
-  "command": ["cargo", "test", "--workspace"],
-  "cwd_rel": ".",
-  "risk_tier": "tier0",
-  "decision": "allow",
-  "exit_code": 0,
-  "timed_out": false,
-  "duration_ms": 1420,
-  "changed_files": [
-    {
-      "path": "crates/tx-core/src/manifest.rs",
-      "op": "modify",
-      "sha256_before": "...",
-      "sha256_after": "..."
-    }
-  ],
-  "stdout_path": "receipts/001.stdout.log",
-  "stderr_path": "receipts/001.stderr.log",
-  "truncated": false
-}
-```
-
-- `risk_tier`: `tier0` | `tier1` | `tier2`
-- `decision`: `allow` | `defer` | `escalate` | `blocked`
-- `op`: `add` | `modify` | `delete`
-- `changed_files` is the net manifest diff across that single command
-  (`shadow_manifest` before vs after), not the cumulative transaction diff.
-  Use `tx diff` for the cumulative base-to-shadow comparison.
-- `stdout_path` / `stderr_path` are relative to the transaction directory.
-  They are non-empty for executed commands; a blocked (tier-2) command records
-  a receipt with `decision: "blocked"`, `exit_code: 2`, and empty log paths
-  (nothing was executed, so no log files are written).
-- `truncated` is `true` when either stream exceeded
-  `limits.max_output_bytes`; log files keep the first N bytes per stream while
-  the child continues to be drained.
-- A timed-out command records `timed_out: true` with `exit_code: -1`; the CLI
-  itself exits `4`. A child terminated by a signal records `128 + signal` as
-  `exit_code` on Unix.
-- Bump `schema_version` for any incompatible change — `ohgo` depends on it.
-
----
-
 ## Backends
 
 `--backend auto` tries candidates in platform order and keeps the first whose
@@ -597,7 +534,33 @@ HEAD (`worktree`), or clears the upper layer over the lowerdir (`overlay`).
 `apfs`, `worktree`, and `copy` are covered by the integration suite. `overlay`
 is experimental and not claimed as passing unless actually executed on Linux.
 
----
+## Integrations
+
+### `ohgo`
+
+Enable the opt-in integration in `~/.ohgo/settings.json`:
+
+```json
+{
+  "agentTx": {
+    "enabled": true,
+    "binary": "/Users/you/.local/bin/tx",
+    "backend": "auto",
+    "mode": "auto",
+    "autoApply": false
+  }
+}
+```
+
+`ohgo` runs its foreground shell commands, background jobs, and shell escapes
+through `tx run --json` (ephemeral under read-only authority), decodes the
+receipt, reads the captured logs, and records the receipt metadata in the
+tool result. `mode: "auto"` falls back to the native shell when `tx` is missing;
+`mode: "strict"` fails closed. `autoApply` defaults to `false`, leaving BUILD
+changes in an active transaction for explicit `tx commit <tx-id>` gating.
+
+Environment overrides: `OHGO_AGENT_TX=1|0`, `OHGO_AGENT_TX_MODE`,
+`OHGO_TX_AUTO_APPLY`, `OHGO_TX_BIN`, `OHGO_TX_POLICY`, `OHGO_TX_BACKEND`.
 
 ## Architecture
 
@@ -628,8 +591,6 @@ flowchart LR
     R --> K
 ```
 
----
-
 ## Storage
 
 All state lives under the workspace’s `.agent-tx/` (best-effort added to
@@ -653,14 +614,30 @@ All state lives under the workspace’s `.agent-tx/` (best-effort added to
 `base_manifest.json` and the receipt JSON files are the durable contract;
 `state.db` is an index over them.
 
----
+## Scope & non-goals
+
+- **Not a kernel sandbox against malicious approved commands.** Once a
+  command is allowed or explicitly approved, it runs as your user on your
+  kernel in the shadow directory. It can still make network calls, read
+  absolute host paths, or exhaust resources up to policy limits. If you must
+  contain actively hostile code, use a VM or container. `agent-tx` is a
+  transaction, policy, and evidence boundary for agents you are already able
+  to run on your machine.
+- **Not an LLM, planner, or auto-fixer.** It never decides what the agent
+  should do; it only makes execution and evidence deterministic.
+- **Not a replacement for git history.** Checkpoints and commits are
+  workspace snapshots, not branches or a replacement for version control.
+- **`overlay` is experimental and not covered by the test suite.** It only
+  works on a Linux host with mount privileges and is not claimed as passing
+  unless actually executed on Linux. `apfs`, `worktree`, and `copy` are the
+  covered backends.
 
 ## Development
 
 ```sh
 cargo build
 cargo test
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
@@ -693,17 +670,26 @@ hard gates:
 ```
 
 Run it against `target/release/tx`; `overlay` results are always labelled
-experimental/untested unless the harness actually executes on Linux.
-
-Reports record the source repository and `tx` binary by basename only, so no
-absolute host paths are written.
-
----
+experimental/untested unless the harness actually executes on Linux. Reports
+record the source repository and `tx` binary by basename only, so no absolute
+host paths are written.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
+development setup, project layout, and review checklist. In short:
+
+1. Open an issue for bugs or proposals before large changes.
+2. Add or update tests for observable behavior.
+3. Run `make check` before opening a pull request.
+
+Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Security
+
+Do not report security vulnerabilities through public issues. See
+[SECURITY.md](SECURITY.md) for the private reporting process and scope notes.
 
 ## License
 
-MIT © 2026 PizenLabs. See [LICENSE](LICENSE).
+[MIT](LICENSE) © PizenLabs
