@@ -413,16 +413,22 @@ fn nested_excludes_symlinks_and_max_file_bytes_are_safe() {
     let sh = shadow(dir.path(), &tx_id);
 
     // Regular files within the exclude globs and size limit were copied;
-    // excluded trees and symlinks were not. Files above max_file_bytes may
-    // exist in the shadow (backends do not promise to prune them) but are
-    // never tracked, hashed, diffed or committed.
+    // excluded trees and symlinks were not. `.git` is a deliberate exception:
+    // the shadow carries its own copy so git commands cannot walk up into the
+    // source repository, while the manifest still excludes it from tracking.
+    // Files above max_file_bytes may exist in the shadow (backends do not
+    // promise to prune them) but are never tracked, hashed, diffed or
+    // committed.
     assert!(sh.join("src/a.txt").is_file());
     assert!(sh.join("exact.txt").is_file());
+    assert!(
+        sh.join(".git/config").is_file(),
+        "shadow must carry its own .git"
+    );
     for absent in [
         "node_modules",
         "src/node_modules",
         "target",
-        ".git",
         "link_file",
         "link_dir",
     ] {

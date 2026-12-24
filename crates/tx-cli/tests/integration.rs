@@ -599,3 +599,133 @@ fn run_reports_conflict_and_preserves_host_bytes() {
     assert!(o.stdout.contains("conflict=yes"), "{}", o.stdout);
     assert!(o.stdout.contains("status=conflict"), "{}", o.stdout);
 }
+
+#[test]
+fn compound_staging_script_is_not_blocked_as_tier2() {
+    let dir = temp_workspace();
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch_s = scratch.path().to_string_lossy().to_string();
+    let script = format!(
+        "mkdir -p {0} && printf 'staged\\n' | tee {0}/note.txt >/dev/null && rm -rf {0}/note.txt && rm -rf {0} && printf 'done\\n'",
+        scratch_s
+    );
+    let o = run_in(
+        dir.path(),
+        &[
+            "run",
+            "--backend",
+            "copy",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ],
+    );
+    assert_eq!(
+        o.code, 0,
+        "benign compound script must not be tier-2 blocked: stdout={} stderr={}",
+        o.stdout, o.stderr
+    );
+    let r: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert!(
+        r["risk_tier"] == "tier0" || r["risk_tier"] == "tier1",
+        "risk_tier={}",
+        r["risk_tier"]
+    );
+    assert_ne!(r["decision"], "blocked");
+}
+
+#[test]
+fn root_rm_stays_blocked_without_token() {
+    let dir = temp_workspace();
+    let o = run_in(
+        dir.path(),
+        &[
+            "run",
+            "--backend",
+            "copy",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "rm -rf / --no-preserve-root",
+        ],
+    );
+    assert_eq!(o.code, 2, "root destruction must exit 2: {}", o.stderr);
+    let r: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(r["risk_tier"], "tier2");
+    assert_eq!(r["decision"], "blocked");
+}
+
+#[test]
+fn copy_backend_carries_git_boundary_not_tracked_by_manifest() {
+    let dir = temp_workspace();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .expect("git must run");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["config", "user.name", "t"]);
+    git(&["add", "src/a.txt"]);
+    git(&["commit", "-qm", "init"]);
+
+    let tx_id = begin(dir.path(), "copy");
+    let sh = shadow(dir.path(), &tx_id);
+    assert!(sh.join(".git").is_dir(), "shadow must carry its own .git");
+
+    // Git run inside the shadow resolves to the shadow root, never the source.
+    let top = run_in(
+        dir.path(),
+        &[
+            "exec",
+            &tx_id,
+            "--json",
+            "--",
+            "git",
+            "rev-parse",
+            "--show-toplevel",
+        ],
+    );
+    assert_eq!(top.code, 0, "shadow git failed: {}", top.stderr);
+    let top_receipt: Value = serde_json::from_str(&top.stdout).unwrap();
+    let top_log = shadow(dir.path(), &tx_id)
+        .parent()
+        .unwrap()
+        .join(top_receipt["stdout_path"].as_str().unwrap());
+    let top_path = read(&top_log);
+    assert_eq!(
+        std::fs::canonicalize(top_path.trim()).unwrap(),
+        std::fs::canonicalize(&sh).unwrap(),
+        "shadow git must resolve to the shadow root"
+    );
+
+    // A change to shadow .git is not tracked and cannot be committed to host.
+    run_in(
+        dir.path(),
+        &[
+            "exec",
+            &tx_id,
+            "--",
+            "sh",
+            "-c",
+            "printf 'shadow-only\\n' >> .git/shadow-marker",
+        ],
+    );
+    let host_git_before = read(&dir.path().join(".git/config"));
+    let c = run_in(dir.path(), &["commit", &tx_id]);
+    assert_eq!(c.code, 0, "commit failed: {}", c.stderr);
+    assert!(!dir.path().join(".git/shadow-marker").exists());
+    assert_eq!(read(&dir.path().join(".git/config")), host_git_before);
+}
