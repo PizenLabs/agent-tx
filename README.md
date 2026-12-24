@@ -1,75 +1,133 @@
 # agent-tx
 
-**A workspace transaction & policy gate for coding agents.**
+**The transaction, receipt, and safety boundary underneath coding agents.**
 
-`agent-tx` lets an autonomous agent (or any script) work inside your repository
-without ever touching the real workspace. Every command runs in an isolated
-shadow workspace; risky commands are hard-gated by a declarative policy; and
-every run produces a machine-readable **receipt** that downstream tools —
-`ohgo` and other agents — treat as the single source of truth.
+`agent-tx` is not a CLI you should type all day. It is the layer that an agent
+runtime (`ohgo`, Claude Code, Codex, a CI harness, or a thin wrapper script)
+calls between *“the agent wants to run this”* and *“the result is allowed to
+land in the real workspace.”*
 
-No VM. No Docker. No LLM in the loop. Decisions are deterministic: policy
-patterns, file hashes, exit codes, and an explicit approval token.
+Every command runs in an isolated shadow workspace, risky actions are gated
+by a deterministic policy, and every execution produces a machine-readable
+`receipt.json`. The real workspace is untouched until a conflict-free commit.
 
----
-
-## Why agent-tx
-
-An agent editing files directly is one bad command away from a lost workday:
-a stray `rm`, an accidental `git push`, a refactor that conflicts with your
-own concurrent edits. `agent-tx` makes that impossible by construction:
-
-1. **Isolation by transaction, not by machine.** Commands run in a shadow
-   workspace (copy-on-write on APFS, a git worktree, or a plain copy). The real
-   workspace is untouched until you explicitly `commit`.
-2. **A deterministic policy gate.** `policy.yaml` classifies every command into
-   a risk tier. Tier 0 runs automatically, Tier 1 runs and is flagged for
-   review, Tier 2 is blocked unless you hand it an approval token.
-3. **A receipt as the contract.** Each `exec` writes `receipt.json` plus
-   captured stdout/stderr, describing exactly what ran, how it exited, and what
-   changed on disk.
-4. **Conflict-safe commit.** If the host workspace changed the same file since
-   `tx begin`, `tx commit` refuses (exit `3`) instead of clobbering your work.
+No VM. No Docker. No LLM in the loop. Decisions are policy patterns, SHA-256
+hashes, exit codes, and an explicit approval token.
 
 ---
 
-## Features
+## Why `agent-tx`?
 
-- **Shadow workspaces** with automatic best-backend selection
-  (APFS clonefile → overlayfs → git worktree → copy).
-- **Policy gate** with regex-matched tiers 0/1/2 and `sha256` approval tokens.
-- **Environment scrubbing** — strip `AWS_*`, `OPENAI_*`, `GITHUB_TOKEN`, … from
-  the child environment before execution.
-- **Process supervision** — process-group timeout, per-stream output caps,
-  clean killing of the whole child group.
-- **Checkpoints & rollback** — snapshot the shadow and restore any point, or
-  the original base state.
-- **Conflict detection** on `commit`, with `--dry-run` and `--force`.
-- **Machine-readable output** — every command supports `--json`.
-- **Auditable state** — SQLite (WAL, 10s `busy_timeout` plus bounded retry of
-  the initial WAL/schema race) transaction index + plain JSON receipts and logs
-  under `.agent-tx/`. Symlinks are never followed or copied, and directory
-  excludes (`.git`, `.agent-tx`, `node_modules`, `target`) match at any depth.
-- **Single static binary**, `tx`, built from four small crates.
+### vs. running agents directly on the host
+
+One bad `rm`, a dirty half-refactor, or an agent’s write racing your own edit
+can wipe real work. Worse, the control plane cannot prove whether tests
+actually ran or what changed — it has to trust the agent’s prose.
+
+`agent-tx` makes the host workspace read-only by construction: the agent runs
+in a copy-on-write shadow (APFS clonefile, git worktree, or plain copy), and
+only `tx commit` applies changes. Commit refuses with exit `3` if the host
+changed the same file concurrently, preserving your bytes.
+
+### vs. interactive `[y/N]` approval prompting
+
+Human approval fatigue sets in after about five prompts; people start
+clicking “yes” without reading. `agent-tx` moves the human to the boundary
+instead of into every command:
+
+- **Tier 0** — auto-allowed in the shadow.
+- **Tier 1** — executed and flagged for batch review in the receipt.
+- **Tier 2** — hard-blocked (exit `2`) unless the caller presents the
+  canonical SHA-256 approval token for the exact transaction and argv.
+- **Conflicting commit** — refused with exit `3`; your concurrent host edits
+  are never silently overwritten.
+
+### vs. full Docker / MicroVM sandboxes
+
+Containers and microVMs are the right tool for hostile code, but they are
+heavy for everyday agent edits: slow boot, broken host toolchains and caches,
+awkward file sync, and duplicate copies of a large repository.
+
+`agent-tx` gives instant copy-on-write/worktree isolation while preserving
+host compilers, package caches, and tool versions. A repair loop is a
+checkpoint plus a rollback, not a container restart.
 
 ---
 
-## Requirements
+## Where it is actually useful for agents
 
-- Rust **1.89+**
-- macOS or Linux (uses Unix process groups and `flock`-style file locking)
+### 1. Control planes & claim auditing (`ohgo`)
+
+`receipt.json` (`schema_version: 1`) records the executed argv, `exit_code`,
+`timed_out`, `duration_ms`, policy `decision`, and per-file
+`sha256_before` / `sha256_after` changes. `ohgo` can consume the receipt
+contract directly instead of parsing agent prose or regex-guessing whether
+tests passed. A fantasized “all tests pass” claim cannot survive a receipt
+with `"exit_code": 1`.
+
+### 2. Cheap repair loops
+
+Agent edits code → checkpoint → build or test fails → rollback → try again.
+On APFS this is a snapshot/restore rather than `git reset --hard` plus
+untracked-file cleanup; representative rollbacks land in the ~85–172 ms
+range for the repositories in the benchmark harness, with exact manifest
+verification that the restored hashes match the checkpoint.
+
+### 3. Parallel human + agent work
+
+You keep editing files on the host while an agent works in its shadow. If you
+both touch the same file, `tx commit` exits `3` and leaves your host bytes
+untouched. Nothing is overwritten silently; the agent can re-read or abandon
+the transaction.
+
+### 4. Headless PR / eval grading & CI
+
+Run an untrusted patch or candidate solution in shadow, export the receipt
+and diff bundle, and discard the shadow with `tx abort` (or
+`tx run --ephemeral`). No host mutation, no leaked transaction state, and a
+verifiable record of the exact command and exit code that graded the patch.
+
+### 5. Secret & runaway hygiene
+
+The child environment is scrubbed of configured prefixes (`AWS_*`,
+`OPENAI_*`, `ANTHROPIC_*`, `GITHUB_TOKEN`, …) before execution. Commands run
+in their own process group; a timeout SIGKILLs the whole group (exit `4`),
+including grandchildren, and per-stream output caps keep noisy children from
+deadlocking on a full pipe.
 
 ---
 
-## Install
+## Honest non-goals
 
-Use the installer to fetch a prebuilt release binary:
+- **Not a kernel sandbox against malicious approved commands.** Once a
+  command is allowed or explicitly approved, it runs as your user on your
+  kernel in the shadow directory. It can still make network calls, read
+  absolute host paths, or exhaust resources up to policy limits. If you must
+  contain actively hostile code, use a VM or container. `agent-tx` is a
+  transaction, policy, and evidence boundary for agents you are already able
+  to run on your machine.
+- **Not an LLM, planner, or auto-fixer.** It never decides what the agent
+  should do; it only makes execution and evidence deterministic.
+- **Not a replacement for git history.** Checkpoints and commits are
+  workspace snapshots, not branches or a replacement for version control.
+- **`overlay` is experimental/untested on macOS.** It requires a Linux host
+  with mount privileges and is not claimed as passing unless actually
+  executed on Linux. `apfs`, `worktree`, and `copy` are the covered backends.
+
+---
+
+## Requirements & install
+
+- Rust **1.89+** (source builds)
+- macOS or Linux (Unix process groups and advisory file locking)
+
+Install a prebuilt release:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/PizenLabs/agent-tx/main/install.sh | sh
 ```
 
-Or from a checkout (builds with Cargo):
+Or from a checkout:
 
 ```sh
 ./install.sh --from-source
@@ -78,38 +136,111 @@ cargo install --path crates/tx-cli
 cargo build --release        # binary at target/release/tx
 ```
 
-`install.sh` (and `make install`) install `tx` plus an `agent-tx` symlink
-into `$HOME/.local/bin` by default; override with `--dir <path>` (or
-`INSTALL_DIR` / `PREFIX`). `install.sh` pins a release with `--version v0.1.0`
-and falls back to a source build when run inside a checkout.
+`install.sh` (and `make install`) install `tx` plus an `agent-tx` symlink into
+`$HOME/.local/bin` by default; override with `--dir <path>` or
+`INSTALL_DIR` / `PREFIX`. Pin a release with `--version v0.1.0`.
 
 ---
 
-## Quick start
+## Fast start: the single-shot workflow
+
+You do not need to drive the nine low-level commands from a shell. Point
+`tx run` at the command an agent would execute:
 
 ```sh
 $ cd my-project
 
+# Isolate, run, print one-line impact, then prompt to commit on clean success.
+$ tx run -- npm test
+
+# Non-interactive agent / wrapper: auto-commit only when conflict-free.
+$ tx run --auto-commit -- sh -c 'cargo fmt && cargo test'
+
+# CI / PR grading: keep receipt.json, never mutate the host.
+$ tx run --ephemeral --json -- ./grade_candidate.sh > receipt.json
+```
+
+What `tx run` does:
+
+1. `begin` — snapshots the host manifest and creates a shadow workspace.
+2. `exec` — classifies, scrubs the environment, runs the command, writes the
+   receipt and logs.
+3. Prints one impact line (or emits the exact `receipt.json` with `--json`):
+
+```text
+tx run: tx-20261224-00 exit=0 status=committed files added=1 modified=1 deleted=0 tier1=1 blocked=no timeout=no conflict=no
+```
+
+4. On failure, policy block, or timeout: **aborts** the shadow and propagates
+   the child / block / timeout exit code (`2` / `4` / child code). `--ephemeral`
+   aborts even on clean success. `--auto-commit` commits only when clean and
+   conflict-free; otherwise a conflict exits `3` and leaves the transaction
+   active without touching the host. A clean run with no workspace changes
+   discards the empty shadow and exits `0`.
+
+**Machine consumers (`ohgo`, CI):** `tx run --json` prints exactly the
+`receipt.json` object from the executed command (`schema_version: 1`) on
+stdout, with no begin/commit prose mixed in. Child logs remain at the
+receipt’s `stdout_path` / `stderr_path`. Use the process exit code for
+transaction outcome (`0` ok, `2` blocked, `3` conflict, `4` timeout).
+
+_Interactive commit prompt:_ `tx run` only prompts when stdin is a TTY, the
+command succeeded with workspace changes, and no conflicts exist. Without a
+TTY and without `--auto-commit` / `--ephemeral`, the transaction is left
+active and the summary prints `status=active`. `tx run` never auto-approves
+tier-2 commands; use the low-level workflow for explicit escalation.
+
+### Try the three rescue scenarios
+
+```sh
+./scripts/demo_value.sh
+```
+
+It uses a throwaway directory and proves: concurrent host edits are refused
+with exit `3` and byte-for-byte preservation; secrets are scrubbed and a
+runaway grandchild is killed on timeout with exit `4`; and a destructive
+failure is rolled back to a checkpoint with exact receipt hash parity.
+
+---
+
+## Low-level commands (reference)
+
+The nine primitive commands remain stable and scriptable; `tx run` is only a
+composition of them.
+
+| Command | Purpose |
+|---|---|
+| `tx begin <dir> [--policy <file>] [--backend auto\|apfs\|overlay\|worktree\|copy]` | Initialize a transaction, capture the base manifest, create the shadow workspace |
+| `tx exec <tx-id> [--approve <token>] -- <cmd...>` | Classify, scrub env, run in the shadow, write a receipt |
+| `tx checkpoint <tx-id> [--name <label>]` | Save a restore point of the shadow |
+| `tx rollback <tx-id> [--to <cp-id\|base>]` | Restore the shadow to a checkpoint or the base state |
+| `tx status <tx-id>` | Status, command count, changed-file count, backend |
+| `tx diff <tx-id> [--stat]` | Diff the shadow against the base manifest |
+| `tx commit <tx-id> [--dry-run] [--force]` | Apply shadow changes atomically to the host, refusing on conflict |
+| `tx abort <tx-id>` | Remove the shadow, mark aborted, keep receipts |
+| `tx receipt <tx-id> [--seq <n>]` | Read a recorded execution receipt |
+
+`<tx-id>` is resolved against `./.agent-tx/`; it may also be a path to a
+transaction directory.
+
+```sh
 $ tx begin .
 tx-id:     tx-20261224-00
 backend:   apfs
 workspace: /Users/me/my-project
 files:     42
 
-# Run something in the shadow workspace. It cannot touch your real files.
 $ tx exec tx-20261224-00 -- cargo test --workspace
 seq 1  tier tier0  decision allow  exit 0  1420ms
 
-# See what the command changed relative to the base manifest.
 $ tx diff tx-20261224-00
 M src/lib.rs
 
-# Apply the shadow changes to the host workspace (refuses on conflict).
 $ tx commit tx-20261224-00
 committed 1 file(s)
 ```
 
-A dangerous command is stopped before it runs:
+A tier-2 command is stopped before it runs:
 
 ```sh
 $ tx exec tx-20261224-00 -- git push origin main
@@ -130,30 +261,11 @@ $ tx status tx-20261224-00 --json
 
 ---
 
-## Commands
-
-| Command | Purpose |
-|---|---|
-| `tx begin <dir> [--policy <file>] [--backend auto\|apfs\|overlay\|worktree\|copy]` | Initialize a transaction, capture the base manifest, create the shadow workspace |
-| `tx exec <tx-id> [--approve <token>] -- <cmd...>` | Classify, scrub env, run in the shadow, write a receipt |
-| `tx checkpoint <tx-id> [--name <label>]` | Save a restore point of the shadow |
-| `tx rollback <tx-id> [--to <cp-id\|base>]` | Restore the shadow to a checkpoint or the base state |
-| `tx status <tx-id>` | Status, command count, changed-file count, backend |
-| `tx diff <tx-id> [--stat]` | Diff the shadow against the base manifest |
-| `tx commit <tx-id> [--dry-run] [--force]` | Apply shadow changes atomically to the host |
-| `tx abort <tx-id>` | Remove the shadow, mark aborted, keep receipts |
-| `tx receipt <tx-id> [--seq <n>]` | Read a recorded execution receipt |
-
-`<tx-id>` is resolved against `./.agent-tx/`; it may also be a path to a
-transaction directory.
-
----
-
 ## Policy (`policy.yaml`)
 
-Pass `--policy <file>` to `tx begin` to set the policy for that transaction.
-The file is snapshotted into the transaction, so `tx exec` is deterministic.
-Without `--policy`, the built-in default is used:
+Pass `--policy <file>` to `tx begin` / `tx run` to set the policy for that
+transaction. The file is snapshotted into the transaction, so `tx exec` is
+deterministic. Without `--policy`, the built-in default is used:
 
 ```yaml
 schema_version: 1
@@ -275,15 +387,17 @@ name starts with a `scrub_prefixes` entry, unless the name is listed in
 
 ## Exit codes
 
+`tx run` and the low-level commands share the same contract:
+
 | Code | Meaning |
 |---|---|
 | `0` | Success (or the child exited 0) |
 | `1` | Internal / runtime error |
 | `2` | Command blocked by the policy gate (tier 2 without approval) |
-| `3` | `tx commit` blocked by a conflict (host changed after `tx begin`) |
-| `4` | `tx exec` timed out |
+| `3` | `tx commit` / `tx run` blocked by a conflict (host changed after `begin`) |
+| `4` | `tx exec` / `tx run` timed out |
 
-For `tx exec`, a child's own non-zero exit code is propagated unchanged; the
+For `tx exec`, a child’s own non-zero exit code is propagated unchanged; the
 receipt is authoritative.
 
 ---
@@ -324,13 +438,16 @@ Every `tx exec` writes `receipts/<seq>.json` plus captured logs:
 - `op`: `add` | `modify` | `delete`
 - `stdout_path` / `stderr_path` are relative to the transaction directory.
 - A blocked (tier-2) command still records a receipt with `decision: "blocked"`.
+- A timed-out command records `timed_out: true` with `exit_code: -1`; the CLI
+  itself exits `4`.
 - Bump `schema_version` for any incompatible change — `ohgo` depends on it.
 
 ---
 
 ## Backends
 
-`tx begin --backend auto` picks the first available backend in this order:
+`tx begin --backend auto` / `tx run --backend auto` picks the first available
+backend in this order:
 
 | Priority | Backend | Platform | Mechanism |
 |---|---|---|---|
@@ -342,7 +459,7 @@ Every `tx exec` writes `receipts/<seq>.json` plus captured logs:
 `apfs`, `worktree`, and `copy` are covered by the integration suite.
 `overlay` requires a Linux host with mount privileges; it is
 **experimental/untested on macOS** and is not claimed as passing unless
-actually executed on Linux (it is not exercised by the macOS benchmark runs).
+actually executed on Linux.
 
 ---
 
@@ -369,16 +486,20 @@ flowchart LR
     H -->|conflict| I[exit 3 · host preserved]
     H -->|clean| J[host workspace updated]
     B --> K[tx abort]
+    R[tx run] --> A
+    R --> C
+    R --> H
+    R --> K
 ```
 
 ---
 
 ## Storage
 
-All state lives under the workspace's `.agent-tx/` (auto-added to
+All state lives under the workspace’s `.agent-tx/` (auto-added to
 `.git/info/exclude` when the workspace is a git repository):
 
-```
+```text
 .agent-tx/
 ├── state.db                     # SQLite (WAL): transactions, receipt index
 └── tx-<id>/
@@ -403,7 +524,7 @@ All state lives under the workspace's `.agent-tx/` (auto-added to
 ```sh
 cargo build
 cargo test
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
 ```
 
