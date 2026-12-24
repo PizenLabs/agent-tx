@@ -544,6 +544,33 @@ fn run_aborts_on_failure_and_ephemeral_success() {
 }
 
 #[test]
+fn run_timeout_flag_overrides_policy_and_exits_4() {
+    let dir = temp_workspace();
+    let started = std::time::Instant::now();
+    let o = run_in(
+        dir.path(),
+        &[
+            "run",
+            "--backend",
+            "copy",
+            "--timeout-sec",
+            "1",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "sleep 30",
+        ],
+    );
+    assert_eq!(o.code, 4, "timeout flag must exit 4: {}", o.stderr);
+    assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    let r: Value = serde_json::from_str(&o.stdout).expect("timeout must still emit receipt JSON");
+    assert_eq!(r["schema_version"], 1);
+    assert_eq!(r["timed_out"], true);
+    assert_eq!(r["exit_code"], -1);
+}
+
+#[test]
 fn run_reports_conflict_and_preserves_host_bytes() {
     let dir = temp_workspace();
     let readme = dir.path().join("README.md");
