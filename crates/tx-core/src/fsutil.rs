@@ -144,8 +144,58 @@ pub fn collect_files(root: &Path, excludes: &[String]) -> Result<Vec<(String, Pa
             .into_owned();
         out.push((rel, entry.path().to_path_buf()));
     }
+
+    // Git never ignores tracked files, even when a `.gitignore` or the user's
+    // global excludes file matches them. The ignore walker has no index, so a
+    // tracked file (e.g. `CHANGELOG.md` matched by a global ignore) would be
+    // silently dropped from the manifest and shadow. Merge index-tracked
+    // regular files back in, still honoring explicit policy excludes.
+    if has_git_dir(&root) {
+        let mut seen: std::collections::BTreeMap<String, PathBuf> = out.into_iter().collect();
+        for rel in tracked_files(&root) {
+            if rel.is_empty() || seen.contains_key(&rel) {
+                continue;
+            }
+            if is_excluded(Path::new(&rel), excludes) {
+                continue;
+            }
+            let abs = root.join(&rel);
+            match std::fs::symlink_metadata(&abs) {
+                Ok(md) if md.file_type().is_file() => {
+                    seen.insert(rel, abs);
+                }
+                _ => {}
+            }
+        }
+        out = seen.into_iter().collect();
+    }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
+}
+
+fn has_git_dir(root: &Path) -> bool {
+    let dot_git = root.join(".git");
+    dot_git.is_dir() || dot_git.is_file()
+}
+
+/// Paths tracked in the repository index at `root`, NUL-separated so spaces
+/// and newlines survive. Returns empty when git is unavailable or root is not
+/// a repository.
+fn tracked_files(root: &Path) -> Vec<String> {
+    let out = match std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z"])
+        .output()
+    {
+        Ok(out) if out.status.success() => out,
+        _ => return Vec::new(),
+    };
+    out.stdout
+        .split(|b| *b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect()
 }
 
 #[cfg(test)]
@@ -200,6 +250,45 @@ mod tests {
         assert!(is_excluded(Path::new("a.log"), &ex));
         assert!(is_excluded(Path::new("build/x/generated.txt"), &ex));
         assert!(!is_excluded(Path::new("src/main.rs"), &ex));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_files_are_not_excluded_by_gitignore() {
+        use std::process::Command;
+
+        let ws = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(ws.path())
+                .args(args)
+                .output()
+        };
+        let init = match git(&["init", "-q"]) {
+            Ok(out) => out,
+            Err(_) => return,
+        };
+        assert!(init.status.success(), "git init failed");
+
+        std::fs::write(ws.path().join(".gitignore"), "tracked.txt\nignored.txt\n").unwrap();
+        std::fs::write(ws.path().join("tracked.txt"), "tracked\n").unwrap();
+        std::fs::write(ws.path().join("ignored.txt"), "ignored\n").unwrap();
+        std::fs::write(ws.path().join("normal.txt"), "normal\n").unwrap();
+        let add = git(&["add", "-f", ".gitignore", "tracked.txt", "normal.txt"]);
+        assert!(
+            add.map(|o| o.status.success()).unwrap_or(false),
+            "git add failed"
+        );
+
+        let files: Vec<String> = collect_files(ws.path(), &[])
+            .unwrap()
+            .into_iter()
+            .map(|(rel, _)| rel)
+            .collect();
+        assert!(files.contains(&"tracked.txt".to_string()), "{files:?}");
+        assert!(files.contains(&"normal.txt".to_string()), "{files:?}");
+        assert!(!files.contains(&"ignored.txt".to_string()), "{files:?}");
     }
 
     #[cfg(unix)]
