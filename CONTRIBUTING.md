@@ -27,12 +27,17 @@ cargo fmt --all -- --check
 - Keep the control/data boundary: decisions come from `policy.yaml`, file
   hashes, exit codes, and the approval token — never from heuristics or intent
   guessing.
+- Keep workspace walks consistent with `git status`: git-tracked files must
+  not be dropped by ignore rules, symlinks are never followed, and
+  `.agent-tx/` stays excluded. Directory shadows must carry their own `.git`
+  without exposing it to the manifest or commit.
 - Any change to the CLI or `receipt.json` shape must bump the relevant
-  `schema_version` and update `README.md` so `ohgo` (Go) can stay in sync.
+  `schema_version` and update `README.md` (plus `spec.md` and `CHANGELOG.md`
+  when contracts or user-visible behavior change) so `ohgo` can stay in sync.
 - Add or update tests covering the changed behavior. The four phase gates in
   `crates/tx-cli/tests/integration.rs` must stay green.
 - Run `cargo clippy --all-targets -- -D warnings` and `cargo fmt` before
-  opening a PR.
+  opening a PR, or run `make check` (lint + test, what CI runs).
 
 ## License
 
