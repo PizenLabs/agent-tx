@@ -10,6 +10,7 @@ pub mod diff;
 pub mod exec;
 pub mod receipt;
 pub mod rollback;
+pub mod run;
 pub mod status;
 
 pub use abort::run as abort;

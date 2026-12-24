@@ -19,9 +19,60 @@ use crate::ExecArgs;
 /// This value is part of the approval-token frame and `receipt.cwd_rel`.
 pub const EXEC_CWD_REL: &str = ".";
 
+/// Result of executing one command inside a transaction.
+pub struct ExecOutcome {
+    pub receipt: Receipt,
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
 pub fn run(args: &ExecArgs, json_out: bool) -> Result<i32> {
+    let outcome = execute(&args.tx_id, args.approve.as_deref(), &args.command)?;
+    if json_out {
+        emit_json(&serde_json::to_value(&outcome.receipt)?);
+    } else if outcome.receipt.decision == Decision::Blocked.as_str() {
+        eprintln!("blocked: tier2 command requires explicit approval");
+        eprintln!(
+            "  approve: tx exec {} --approve {} -- {}",
+            outcome.receipt.tx_id,
+            approve_token(
+                &outcome.receipt.tx_id,
+                EXEC_CWD_REL,
+                &outcome.receipt.command
+            ),
+            outcome.receipt.command.join(" ")
+        );
+    } else {
+        let receipt = &outcome.receipt;
+        println!(
+            "seq {}  tier {}  decision {}  exit {}  {}ms",
+            receipt.seq,
+            receipt.risk_tier,
+            receipt.decision,
+            receipt.exit_code,
+            receipt.duration_ms
+        );
+        for change in &receipt.changed_files {
+            let op = match change.op {
+                tx_core::manifest::FileOp::Add => "A",
+                tx_core::manifest::FileOp::Modify => "M",
+                tx_core::manifest::FileOp::Delete => "D",
+            };
+            println!("  {op} {}", change.path);
+        }
+        if receipt.truncated {
+            println!("  (output truncated at limit)");
+        }
+    }
+    Ok(outcome.exit_code)
+}
+
+/// Load the transaction, classify/scrub/execute one command and write its
+/// receipt without formatting any output.
+pub fn execute(tx_id: &str, approve: Option<&str>, command: &[String]) -> Result<ExecOutcome> {
     let cwd = std::env::current_dir().context("reading cwd")?;
-    let ctx = TxContext::load(&args.tx_id, &cwd)?;
+    let ctx = TxContext::load(tx_id, &cwd)?;
     if !ctx.is_active() {
         anyhow::bail!(
             "transaction {} is not active (status: {})",
@@ -31,29 +82,27 @@ pub fn run(args: &ExecArgs, json_out: bool) -> Result<i32> {
     }
     let _lock = TxLock::acquire_exclusive(&ctx.paths.lock_path())?;
 
-    let command = &args.command;
     match classify_command(&ctx.policy, command) {
         RiskTier::Tier2 => {
             let expected = approve_token(ctx.id(), EXEC_CWD_REL, command);
-            match &args.approve {
-                Some(tok) if *tok == expected => {
-                    execute(&ctx, command, RiskTier::Tier2, Decision::Escalate, json_out)
+            match approve {
+                Some(tok) if tok == expected => {
+                    execute_cmd(&ctx, command, RiskTier::Tier2, Decision::Escalate)
                 }
-                _ => block(&ctx, command, json_out),
+                _ => block(&ctx, command),
             }
         }
-        RiskTier::Tier1 => execute(&ctx, command, RiskTier::Tier1, Decision::Defer, json_out),
-        RiskTier::Tier0 => execute(&ctx, command, RiskTier::Tier0, Decision::Allow, json_out),
+        RiskTier::Tier1 => execute_cmd(&ctx, command, RiskTier::Tier1, Decision::Defer),
+        RiskTier::Tier0 => execute_cmd(&ctx, command, RiskTier::Tier0, Decision::Allow),
     }
 }
 
-fn execute(
+fn execute_cmd(
     ctx: &TxContext,
     command: &[String],
     tier: RiskTier,
     decision: Decision,
-    json_out: bool,
-) -> Result<i32> {
+) -> Result<ExecOutcome> {
     let store = ctx.store()?;
     let seq = store.next_seq(ctx.id())?;
     let before = ctx.shadow_manifest()?;
@@ -105,38 +154,21 @@ fn execute(
     ctx.store()?
         .record_receipt(ctx.id(), seq, receipt_path.to_string_lossy().as_ref())?;
 
-    if json_out {
-        emit_json(&serde_json::to_value(&receipt)?);
-    } else {
-        println!(
-            "seq {}  tier {}  decision {}  exit {}  {}ms",
-            receipt.seq,
-            receipt.risk_tier,
-            receipt.decision,
-            receipt.exit_code,
-            receipt.duration_ms
-        );
-        for change in &receipt.changed_files {
-            let op = match change.op {
-                tx_core::manifest::FileOp::Add => "A",
-                tx_core::manifest::FileOp::Modify => "M",
-                tx_core::manifest::FileOp::Delete => "D",
-            };
-            println!("  {op} {}", change.path);
-        }
-        if receipt.truncated {
-            println!("  (output truncated at limit)");
-        }
-    }
-
-    Ok(if outcome.timed_out {
+    let exit_code = if outcome.timed_out {
         4
     } else {
         outcome.exit_code
+    };
+
+    Ok(ExecOutcome {
+        receipt,
+        exit_code,
+        stdout: outcome.stdout,
+        stderr: outcome.stderr,
     })
 }
 
-fn block(ctx: &TxContext, command: &[String], json_out: bool) -> Result<i32> {
+fn block(ctx: &TxContext, command: &[String]) -> Result<ExecOutcome> {
     let store = ctx.store()?;
     let seq = store.next_seq(ctx.id())?;
 
@@ -158,16 +190,10 @@ fn block(ctx: &TxContext, command: &[String], json_out: bool) -> Result<i32> {
     ctx.store()?
         .record_receipt(ctx.id(), seq, path.to_string_lossy().as_ref())?;
 
-    if json_out {
-        emit_json(&serde_json::to_value(&receipt)?);
-    } else {
-        eprintln!("blocked: tier2 command requires explicit approval");
-        eprintln!(
-            "  approve: tx exec {} --approve {} -- {}",
-            ctx.id(),
-            approve_token(ctx.id(), EXEC_CWD_REL, command),
-            command.join(" ")
-        );
-    }
-    Ok(2)
+    Ok(ExecOutcome {
+        receipt,
+        exit_code: 2,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    })
 }

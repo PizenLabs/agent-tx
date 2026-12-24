@@ -26,9 +26,63 @@ use crate::ctx::TxContext;
 use crate::output::emit_json;
 use crate::CommitArgs;
 
+/// Result of a commit attempt, before output formatting.
+pub struct CommitOutcome {
+    pub tx_id: String,
+    pub exit_code: i32,
+    pub dry_run: bool,
+    pub would_apply: Vec<FileChange>,
+    pub conflicts: Vec<String>,
+    pub applied: usize,
+    pub forced: bool,
+}
+
 pub fn run(args: &CommitArgs, json_out: bool) -> Result<i32> {
+    let outcome = commit_transaction(&args.tx_id, args.dry_run, args.force)?;
+    if json_out {
+        if outcome.dry_run {
+            emit_json(&json!({
+                "tx_id": &outcome.tx_id,
+                "dry_run": true,
+                "would_apply": &outcome.would_apply,
+                "conflicts": &outcome.conflicts,
+            }));
+        } else if outcome.exit_code == 3 {
+            emit_json(&json!({
+                "tx_id": &outcome.tx_id,
+                "status": "conflict",
+                "conflicts": &outcome.conflicts,
+            }));
+        } else {
+            emit_json(&json!({
+                "tx_id": &outcome.tx_id,
+                "status": "committed",
+                "applied": outcome.applied,
+                "forced": outcome.forced,
+            }));
+        }
+    } else if outcome.dry_run {
+        println!("would apply {} file(s):", outcome.would_apply.len());
+        for change in &outcome.would_apply {
+            println!("  {:?} {}", change.op, change.path);
+        }
+        if !outcome.conflicts.is_empty() {
+            println!("conflicts ({}):", outcome.conflicts.len());
+            for p in &outcome.conflicts {
+                println!("  {p}");
+            }
+        }
+    } else if outcome.exit_code == 3 {
+        print_conflict(&outcome.conflicts);
+    } else {
+        println!("committed {} file(s)", outcome.applied);
+    }
+    Ok(outcome.exit_code)
+}
+
+pub fn commit_transaction(tx_id: &str, dry_run: bool, force: bool) -> Result<CommitOutcome> {
     let cwd = std::env::current_dir().context("reading cwd")?;
-    let ctx = TxContext::load(&args.tx_id, &cwd)?;
+    let ctx = TxContext::load(tx_id, &cwd)?;
     if !ctx.is_active() {
         anyhow::bail!("transaction {} is not active", ctx.id());
     }
@@ -39,32 +93,28 @@ pub fn run(args: &CommitArgs, json_out: bool) -> Result<i32> {
     let shadow_changes = diff_manifests(&ctx.base_manifest, &shadow);
     let conflicts = conflicting_paths(&ctx.base_manifest, &shadow, &host);
 
-    if args.dry_run {
-        if json_out {
-            emit_json(&json!({
-                "tx_id": ctx.id(),
-                "dry_run": true,
-                "would_apply": shadow_changes,
-                "conflicts": conflicts,
-            }));
-        } else {
-            println!("would apply {} file(s):", shadow_changes.len());
-            for change in &shadow_changes {
-                println!("  {:?} {}", change.op, change.path);
-            }
-            if !conflicts.is_empty() {
-                println!("conflicts ({}):", conflicts.len());
-                for p in &conflicts {
-                    println!("  {p}");
-                }
-            }
-        }
-        return Ok(0);
+    if dry_run {
+        return Ok(CommitOutcome {
+            tx_id: ctx.id().to_string(),
+            exit_code: 0,
+            dry_run: true,
+            would_apply: shadow_changes,
+            conflicts,
+            applied: 0,
+            forced: false,
+        });
     }
 
-    if !conflicts.is_empty() && !args.force {
-        emit_conflict(&ctx, &conflicts, json_out);
-        return Ok(3);
+    if !conflicts.is_empty() && !force {
+        return Ok(CommitOutcome {
+            tx_id: ctx.id().to_string(),
+            exit_code: 3,
+            dry_run: false,
+            would_apply: shadow_changes,
+            conflicts,
+            applied: 0,
+            forced: false,
+        });
     }
 
     let shadow_dir = ctx.paths.shadow();
@@ -107,7 +157,7 @@ pub fn run(args: &CommitArgs, json_out: bool) -> Result<i32> {
 
     // Narrow the race window: re-walk the host after staging and refuse on
     // any changed path before applying anything.
-    if !args.force {
+    if !force {
         let host_now = ctx.host_manifest()?;
         let mut raced = Vec::new();
         for (change, _) in &targets {
@@ -123,8 +173,15 @@ pub fn run(args: &CommitArgs, json_out: bool) -> Result<i32> {
         }
         if !raced.is_empty() {
             let _ = std::fs::remove_dir_all(&work);
-            emit_conflict(&ctx, &raced, json_out);
-            return Ok(3);
+            return Ok(CommitOutcome {
+                tx_id: ctx.id().to_string(),
+                exit_code: 3,
+                dry_run: false,
+                would_apply: shadow_changes,
+                conflicts: raced,
+                applied: 0,
+                forced: false,
+            });
         }
     }
 
@@ -135,7 +192,7 @@ pub fn run(args: &CommitArgs, json_out: bool) -> Result<i32> {
     let apply_result: Result<()> = (|| {
         for (change, target) in &targets {
             let rel = safe_rel_path(&change.path)?;
-            if !args.force && !host_matches_snapshot(target, &change.path, &host) {
+            if !force && !host_matches_snapshot(target, &change.path, &host) {
                 conflict_path = Some(change.path.clone());
                 return Ok(());
             }
@@ -178,8 +235,15 @@ pub fn run(args: &CommitArgs, json_out: bool) -> Result<i32> {
                 backup_dir.display()
             ));
         }
-        emit_conflict(&ctx, &[path], json_out);
-        return Ok(3);
+        return Ok(CommitOutcome {
+            tx_id: ctx.id().to_string(),
+            exit_code: 3,
+            dry_run: false,
+            would_apply: shadow_changes,
+            conflicts: vec![path],
+            applied: 0,
+            forced: false,
+        });
     }
 
     if let Err(e) = apply_result {
@@ -212,36 +276,28 @@ pub fn run(args: &CommitArgs, json_out: bool) -> Result<i32> {
     let _ = std::fs::remove_dir_all(&work);
     let _ = ctx.backend.cleanup(&shadow_dir);
 
-    if json_out {
-        emit_json(&json!({
-            "tx_id": ctx.id(),
-            "status": "committed",
-            "applied": shadow_changes.len(),
-            "forced": !conflicts.is_empty() && args.force,
-        }));
-    } else {
-        println!("committed {} file(s)", shadow_changes.len());
-    }
-    Ok(0)
+    let applied_count = shadow_changes.len();
+    let forced = !conflicts.is_empty() && force;
+    Ok(CommitOutcome {
+        tx_id: ctx.id().to_string(),
+        exit_code: 0,
+        dry_run: false,
+        would_apply: shadow_changes,
+        conflicts,
+        applied: applied_count,
+        forced,
+    })
 }
 
-fn emit_conflict(ctx: &TxContext, conflicts: &[String], json_out: bool) {
-    if json_out {
-        emit_json(&json!({
-            "tx_id": ctx.id(),
-            "status": "conflict",
-            "conflicts": conflicts,
-        }));
-    } else {
-        println!(
-            "commit blocked: {} conflicting file(s) changed on the host:",
-            conflicts.len()
-        );
-        for p in conflicts {
-            println!("  {p}");
-        }
-        println!("re-run with --force to overwrite host changes, or resolve them first");
+fn print_conflict(conflicts: &[String]) {
+    println!(
+        "commit blocked: {} conflicting file(s) changed on the host:",
+        conflicts.len()
+    );
+    for p in conflicts {
+        println!("  {p}");
     }
+    println!("re-run with --force to overwrite host changes, or resolve them first");
 }
 
 /// One host file already mutated by the apply loop.

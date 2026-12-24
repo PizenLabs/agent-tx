@@ -1,5 +1,7 @@
 //! `tx begin` — initialize a transaction.
 
+use std::path::{Path, PathBuf};
+
 use anyhow::{Context, Result};
 use serde_json::json;
 use tx_backend::{auto_candidates, backend_by_name};
@@ -11,11 +13,44 @@ use crate::commands::common::{create_tx_id, ignore_agent_tx};
 use crate::output::emit_json;
 use crate::BeginArgs;
 
+/// Result of initializing a transaction, before any output formatting.
+pub struct BeginOutcome {
+    pub tx_id: String,
+    pub backend: String,
+    pub workspace: PathBuf,
+    pub file_count: usize,
+}
+
 pub fn run(args: &BeginArgs, json_out: bool) -> Result<i32> {
-    let source = args
-        .dir
+    let outcome = begin_transaction(&args.dir, args.policy.as_deref(), &args.backend)?;
+    print_outcome(&outcome, json_out);
+    Ok(0)
+}
+
+fn print_outcome(outcome: &BeginOutcome, json_out: bool) {
+    if json_out {
+        emit_json(&json!({
+            "tx_id": outcome.tx_id,
+            "backend": outcome.backend,
+            "workspace": outcome.workspace,
+            "file_count": outcome.file_count,
+        }));
+    } else {
+        println!("tx-id:     {}", outcome.tx_id);
+        println!("backend:   {}", outcome.backend);
+        println!("workspace: {}", outcome.workspace.display());
+        println!("files:     {}", outcome.file_count);
+    }
+}
+
+pub fn begin_transaction(
+    dir: &Path,
+    policy_path: Option<&Path>,
+    backend_name: &str,
+) -> Result<BeginOutcome> {
+    let source = dir
         .canonicalize()
-        .with_context(|| format!("resolving workspace {}", args.dir.display()))?;
+        .with_context(|| format!("resolving workspace {}", dir.display()))?;
     if !source.is_dir() {
         anyhow::bail!("{} is not a directory", source.display());
     }
@@ -35,11 +70,11 @@ pub fn run(args: &BeginArgs, json_out: bool) -> Result<i32> {
     let _lock = TxLock::acquire_exclusive(&tx_dir.join("lock"))?;
 
     // Snapshot the policy into the transaction so `tx exec` is deterministic.
-    let policy = match &args.policy {
+    let policy = match policy_path {
         Some(path) => tx_policy::Policy::load(path)?,
         None => tx_policy::Policy::parse(tx_policy::default_policy_yaml())?,
     };
-    let policy_yaml = match &args.policy {
+    let policy_yaml = match policy_path {
         Some(path) => {
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
         }
@@ -60,7 +95,7 @@ pub fn run(args: &BeginArgs, json_out: bool) -> Result<i32> {
     // Create the shadow workspace. With `auto`, try each candidate backend in
     // priority order and keep the first whose `prepare` succeeds.
     let shadow = tx_dir.join("shadow");
-    let backend: Box<dyn tx_backend::WorkspaceBackend> = if args.backend == "auto" {
+    let backend: Box<dyn tx_backend::WorkspaceBackend> = if backend_name == "auto" {
         let mut chosen = None;
         let mut failures = Vec::new();
         for name in auto_candidates(&source) {
@@ -81,7 +116,7 @@ pub fn run(args: &BeginArgs, json_out: bool) -> Result<i32> {
             )
         })?
     } else {
-        let candidate = backend_by_name(&args.backend)?;
+        let candidate = backend_by_name(backend_name)?;
         let _ = candidate.cleanup(&shadow);
         candidate.prepare(&source, &shadow, &excludes)?;
         candidate
@@ -101,18 +136,10 @@ pub fn run(args: &BeginArgs, json_out: bool) -> Result<i32> {
         backend.name(),
     )?;
 
-    if json_out {
-        emit_json(&json!({
-            "tx_id": tx_id,
-            "backend": backend.name(),
-            "workspace": source,
-            "file_count": base_manifest.files.len(),
-        }));
-    } else {
-        println!("tx-id:     {tx_id}");
-        println!("backend:   {}", backend.name());
-        println!("workspace: {}", source.display());
-        println!("files:     {}", base_manifest.files.len());
-    }
-    Ok(0)
+    Ok(BeginOutcome {
+        tx_id,
+        backend: backend.name().to_string(),
+        workspace: source,
+        file_count: base_manifest.files.len(),
+    })
 }
