@@ -46,8 +46,10 @@ own concurrent edits. `agent-tx` makes that impossible by construction:
   the original base state.
 - **Conflict detection** on `commit`, with `--dry-run` and `--force`.
 - **Machine-readable output** — every command supports `--json`.
-- **Auditable state** — SQLite (WAL) transaction index + plain JSON receipts
-  and logs under `.agent-tx/`.
+- **Auditable state** — SQLite (WAL, 10s `busy_timeout` plus bounded retry of
+  the initial WAL/schema race) transaction index + plain JSON receipts and logs
+  under `.agent-tx/`. Symlinks are never followed or copied, and directory
+  excludes (`.git`, `.agent-tx`, `node_modules`, `target`) match at any depth.
 - **Single static binary**, `tx`, built from four small crates.
 
 ---
@@ -208,22 +210,59 @@ mechanism. Tier 2 is checked before tier 1.
 
 ### Approval token
 
-A tier-2 command runs only when `--approve` equals:
+A tier-2 command runs only when `--approve` equals the canonical SHA-256
+(hex) token over a domain-separated, length-prefixed frame:
 
-```
-sha256_hex(tx_id + command.join(" "))
+```text
+"agent-tx.approve.v2\0"
+u64_be(len(tx_id))    || tx_id
+u64_be(len(cwd_rel))  || cwd_rel
+u64_be(argc)
+for each argv element:
+    u64_be(len(arg))  || arg
 ```
 
-where `command` is the argv joined by single spaces. `ohgo` (Go) computes the
-same value:
+`cwd_rel` is the receipt's `cwd_rel` value; `tx exec` currently always runs at
+the shadow root, so it is `"."`. Every field is length-prefixed with a
+big-endian `u64` and argv carries an explicit `argc`, so split points and
+argument boundaries are unambiguous (the old naive concatenation allowed
+`tx-ab` + `["c"]` to collide with `tx-a` + `["bc"]`, and `["a b"]` to collide
+with `["a","b"]`).
+
+`ohgo` (Go) computes the same value:
 
 ```go
-func ApproveToken(txID string, command []string) string {
-    joined := strings.Join(command, " ")
-    sum := sha256.Sum256([]byte(txID + joined))
-    return hex.EncodeToString(sum[:])
+const approveDomain = "agent-tx.approve.v2"
+
+func writeField(buf *bytes.Buffer, s string) {
+	_ = binary.Write(buf, binary.BigEndian, uint64(len(s)))
+	buf.WriteString(s)
+}
+
+func ApproveToken(txID, cwdRel string, command []string) string {
+	var buf bytes.Buffer
+	buf.WriteString(approveDomain)
+	buf.WriteByte(0)
+	writeField(&buf, txID)
+	writeField(&buf, cwdRel)
+	_ = binary.Write(&buf, binary.BigEndian, uint64(len(command)))
+	for _, arg := range command {
+		writeField(&buf, arg)
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	return hex.EncodeToString(sum[:])
 }
 ```
+
+Contract vector:
+`ApproveToken("tx-20261224-00", ".", []string{"git", "push", "origin", "main"})`
+= `5b7bf19312e7f97477269f66133b110d370923686e13b3d6512de4d3be57064b`.
+
+**Backward compatibility:** tokens from the previous naive
+`sha256(tx_id + strings.Join(argv, " "))` formula are rejected with exit `2`
+(no legacy fallback). Tokens are derived on demand and never stored, so there
+is no on-disk migration. Any incompatible framing change must bump the domain
+suffix (`agent-tx.approve.v2`) and update `ohgo` in lockstep.
 
 ### Environment scrubbing
 
@@ -301,8 +340,9 @@ Every `tx exec` writes `receipts/<seq>.json` plus captured logs:
 | 4 | `copy` | any | plain recursive copy |
 
 `apfs`, `worktree`, and `copy` are covered by the integration suite.
-`overlay` requires a Linux host with mount privileges and is not exercisable on
-macOS.
+`overlay` requires a Linux host with mount privileges; it is
+**experimental/untested on macOS** and is not claimed as passing unless
+actually executed on Linux (it is not exercised by the macOS benchmark runs).
 
 ---
 
@@ -381,7 +421,22 @@ make install       # install tx to /usr/local/bin (override PREFIX=...)
 
 Tests cover the four delivery gates: shadow isolation, timeout + env scrubbing,
 policy blocking + rollback, and conflict-safe commit — see
-`crates/tx-cli/tests/integration.rs`.
+`crates/tx-cli/tests/integration.rs`; golden contracts (receipt schema, exit
+codes `0–4`, `status`/`diff --json`, symlink/exclude boundaries, concurrent
+SQLite access and locks) live in `crates/tx-cli/tests/contract.rs`.
+
+The reproducible benchmark harness runs the workflow on isolated copies of a
+repository (never mutating the source) and emits a JSON report with five runs,
+cold/warm split, latency percentiles, `.agent-tx/` disk delta, peak RSS and
+hard gates:
+
+```sh
+./scripts/bench_agent_tx.sh --repo /path/to/repo --name my-repo \
+    --runs 5 --out bench-report.json
+```
+
+Run it against `target/release/tx`; `overlay` results are always labelled
+experimental/untested unless the harness actually executes on Linux.
 
 ---
 
