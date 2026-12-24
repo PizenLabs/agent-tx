@@ -71,7 +71,7 @@ struct ExecArgs {
     #[arg(value_name = "TX_ID")]
     tx_id: String,
 
-    /// Approval token for a tier-2 command: sha256(tx_id + command).
+    /// Approval token for a tier-2 command (canonical SHA-256 frame over tx_id, cwd_rel and argv).
     #[arg(long, value_name = "TOKEN")]
     approve: Option<String>,
 
