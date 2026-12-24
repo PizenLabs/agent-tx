@@ -46,10 +46,10 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: agent-tx-linux-x86_64.tar.gz
-          - os: macos-26-intel
+          - os: macos-26
             target: aarch64-apple-darwin
             archive: agent-tx-macos-aarch64.tar.gz
-          - os: macos-26-intel
+          - os: macos-26
             target: x86_64-apple-darwin
             archive: agent-tx-macos-x86_64.tar.gz
     runs-on: ${{ matrix.os }}
