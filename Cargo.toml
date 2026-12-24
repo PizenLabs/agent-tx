@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tx-core",
+    "crates/tx-policy",
+    "crates/tx-backend",
+    "crates/tx-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.89"
+authors = ["PizenLabs"]
+repository = "https://github.com/PizenLabs/agent-tx"
+keywords = ["agent", "transaction", "sandbox", "policy", "workspace"]
+categories = ["command-line-utilities", "development-tools"]
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+ignore = "0.4"
+globset = "0.4"
+regex = "1"
+rusqlite = { version = "0.31", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"

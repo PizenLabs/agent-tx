@@ -1,0 +1,47 @@
+name: Bug report
+description: Something behaved incorrectly.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Include the command you ran, expected vs actual behavior, and exit code.
+      placeholder: |
+        $ tx exec tx-... -- ...
+        expected:
+        actual:
+    validations:
+      required: true
+  - type: textarea
+    id: receipt
+    attributes:
+      label: Receipt / logs
+      description: Paste `tx receipt <id>` output or relevant `receipts/*.log` if available.
+      render: json
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: agent-tx version
+      placeholder: "0.1.0 (or commit sha)"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Linux
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: backend
+    attributes:
+      label: Backend
+      placeholder: "auto / apfs / overlay / worktree / copy"
+    validations:
+      required: false

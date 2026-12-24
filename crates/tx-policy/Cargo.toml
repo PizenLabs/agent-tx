@@ -1,0 +1,18 @@
+[package]
+name = "tx-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Policy parsing, risk classification, and env scrubbing for agent-tx"
+
+[dependencies]
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+regex = { workspace = true }
+anyhow = { workspace = true }
+tx-core = { path = "../tx-core" }

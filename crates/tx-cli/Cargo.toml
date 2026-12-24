@@ -1,0 +1,28 @@
+[package]
+name = "tx-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Command-line interface and process supervisor for agent-tx"
+
+[[bin]]
+name = "tx"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true }
+libc = { workspace = true }
+tx-core = { path = "../tx-core" }
+tx-policy = { path = "../tx-policy" }
+tx-backend = { path = "../tx-backend" }
+
+[dev-dependencies]
+tempfile = { workspace = true }

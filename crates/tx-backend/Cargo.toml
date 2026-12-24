@@ -1,0 +1,16 @@
+[package]
+name = "tx-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Shadow workspace backends for agent-tx"
+
+[dependencies]
+anyhow = { workspace = true }
+libc = { workspace = true }
+tx-core = { path = "../tx-core" }
