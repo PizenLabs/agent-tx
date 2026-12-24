@@ -30,6 +30,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Single-shot begin → exec → summarize/commit/abort workflow.
+    Run(RunArgs),
     /// Initialize a transaction: capture the base manifest and create the shadow workspace.
     Begin(BeginArgs),
     /// Classify, scrub, execute a command in the shadow workspace and write a receipt.
@@ -48,6 +50,35 @@ enum Command {
     Abort(AbortArgs),
     /// Read a recorded execution receipt.
     Receipt(ReceiptArgs),
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    /// Automatically commit the shadow changes on clean success (when conflict-free).
+    #[arg(long)]
+    auto_commit: bool,
+
+    /// Always abort after execution, even on clean success (for CI / PR grading).
+    #[arg(long)]
+    ephemeral: bool,
+
+    /// Policy file to use (defaults to the built-in policy).
+    #[arg(long, value_name = "FILE")]
+    policy: Option<PathBuf>,
+
+    /// Isolation backend: auto, apfs, overlay, worktree or copy.
+    #[arg(long, value_name = "BACKEND", default_value = "auto")]
+    backend: String,
+
+    /// The command to run. Everything after `--` is taken verbatim.
+    #[arg(
+        value_name = "CMD",
+        num_args = 1..,
+        required = true,
+        allow_hyphen_values = true,
+        trailing_var_arg = true
+    )]
+    command: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -167,6 +198,7 @@ fn main() {
 
 fn run(cli: Cli) -> anyhow::Result<i32> {
     match cli.command {
+        Command::Run(a) => commands::run::run(&a, cli.json),
         Command::Begin(a) => begin::run(&a, cli.json),
         Command::Exec(a) => exec::run(&a, cli.json),
         Command::Checkpoint(a) => checkpoint::run(&a, cli.json),
