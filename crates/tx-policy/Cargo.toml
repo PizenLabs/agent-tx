@@ -6,8 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
+publish.workspace = true
 description = "Policy parsing, risk classification, and env scrubbing for agent-tx"
 
 [dependencies]
@@ -15,4 +17,4 @@ serde = { workspace = true }
 serde_yaml = { workspace = true }
 regex = { workspace = true }
 anyhow = { workspace = true }
-tx-core = { path = "../tx-core" }
+tx-core = { workspace = true }

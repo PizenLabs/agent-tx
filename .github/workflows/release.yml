@@ -12,8 +12,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    name: verify tag matches workspace version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - id: check
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          mapfile -t versions < <(
+            cargo metadata --no-deps --format-version 1 \
+              | jq -r '.packages[].version' \
+              | sort -u
+          )
+          if [[ "${#versions[@]}" -ne 1 || "${versions[0]}" != "$version" ]]; then
+            echo "::error::Tag ${tag} does not match workspace version(s): ${versions[*]}"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Tag ${tag} matches workspace version ${version}"
+
   build:
     name: build (${{ matrix.target }})
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -40,6 +65,44 @@ jobs:
           cp README.md LICENSE dist/
           ln -sf tx dist/agent-tx
           tar -C dist -czf "${{ matrix.archive }}" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+
+  publish:
+    name: publish to crates.io
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish workspace crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          for crate in tx-core tx-policy tx-backend tx-cli; do
+            if curl -fsS -H "User-Agent: agent-tx-release" \
+              "https://crates.io/api/v1/crates/${crate}/${VERSION}" >/dev/null; then
+              echo "${crate}@${VERSION} is already published; skipping"
+              continue
+            fi
+            cargo publish --locked -p "$crate"
+          done
+
+  release:
+    name: github release
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - uses: softprops/action-gh-release@v3
         with:
-          files: ${{ matrix.archive }}
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          files: dist/*.tar.gz

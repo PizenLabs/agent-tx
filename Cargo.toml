@@ -14,8 +14,10 @@ license = "MIT"
 rust-version = "1.89"
 authors = ["PizenLabs"]
 repository = "https://github.com/PizenLabs/agent-tx"
+readme = "README.md"
 keywords = ["agent", "transaction", "sandbox", "policy", "workspace"]
 categories = ["command-line-utilities", "development-tools"]
+publish = ["crates-io"]
 
 [workspace.dependencies]
 anyhow = "1"
@@ -30,6 +32,9 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 tempfile = "3"
+tx-core = { path = "crates/tx-core", version = "0.1.0" }
+tx-policy = { path = "crates/tx-policy", version = "0.1.0" }
+tx-backend = { path = "crates/tx-backend", version = "0.1.0" }
 
 [profile.release]
 lto = "thin"
