@@ -22,7 +22,7 @@ pub struct BeginOutcome {
 }
 
 pub fn run(args: &BeginArgs, json_out: bool) -> Result<i32> {
-    let outcome = begin_transaction(&args.dir, args.policy.as_deref(), &args.backend)?;
+    let outcome = begin_transaction(&args.dir, args.policy.as_deref(), &args.backend, None)?;
     print_outcome(&outcome, json_out);
     Ok(0)
 }
@@ -47,6 +47,7 @@ pub fn begin_transaction(
     dir: &Path,
     policy_path: Option<&Path>,
     backend_name: &str,
+    timeout_sec: Option<u64>,
 ) -> Result<BeginOutcome> {
     let source = dir
         .canonicalize()
@@ -70,15 +71,21 @@ pub fn begin_transaction(
     let _lock = TxLock::acquire_exclusive(&tx_dir.join("lock"))?;
 
     // Snapshot the policy into the transaction so `tx exec` is deterministic.
-    let policy = match policy_path {
+    let mut policy = match policy_path {
         Some(path) => tx_policy::Policy::load(path)?,
         None => tx_policy::Policy::parse(tx_policy::default_policy_yaml())?,
     };
-    let policy_yaml = match policy_path {
-        Some(path) => {
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
+    if let Some(sec) = timeout_sec {
+        policy.limits.timeout_sec = sec.max(1);
+    }
+    let policy_yaml = if timeout_sec.is_some() {
+        policy.to_yaml()?
+    } else {
+        match policy_path {
+            Some(path) => std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?,
+            None => tx_policy::default_policy_yaml().to_string(),
         }
-        None => tx_policy::default_policy_yaml().to_string(),
     };
     std::fs::write(tx_dir.join("policy.yaml"), &policy_yaml)?;
 
