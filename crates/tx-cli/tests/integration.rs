@@ -432,3 +432,143 @@ fn worktree_backend_roundtrip() {
     assert_eq!(c.code, 0, "worktree commit failed: {}", c.stderr);
     assert_eq!(read(&dir.path().join("a.txt")), "v1\nv2\n");
 }
+
+// ───────────────────────── single-shot `tx run` ─────────────────────────
+
+#[test]
+fn run_auto_commit_emits_exact_receipt_json() {
+    let dir = temp_workspace();
+    let o = run_in(
+        dir.path(),
+        &[
+            "run",
+            "--backend",
+            "copy",
+            "--auto-commit",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "printf 'new\\n' > src/a.txt",
+        ],
+    );
+    assert_eq!(o.code, 0, "run failed: {}\n{}", o.stderr, o.stdout);
+
+    let r: Value = serde_json::from_str(&o.stdout).expect("run --json emitted non-JSON");
+    let mut keys: Vec<String> = r.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "backend",
+            "changed_files",
+            "command",
+            "cwd_rel",
+            "decision",
+            "duration_ms",
+            "exit_code",
+            "risk_tier",
+            "schema_version",
+            "seq",
+            "stderr_path",
+            "stdout_path",
+            "timed_out",
+            "truncated",
+            "tx_id",
+        ]
+    );
+    assert_eq!(r["schema_version"], 1);
+    assert_eq!(r["exit_code"], 0);
+    assert_eq!(r["decision"], "allow");
+    assert_eq!(r["changed_files"][0]["path"], "src/a.txt");
+    assert_eq!(r["changed_files"][0]["op"], "modify");
+
+    assert_eq!(read(&dir.path().join("src/a.txt")), "new\n");
+    let tx_id = r["tx_id"].as_str().unwrap();
+    let s = run_in(dir.path(), &["status", tx_id, "--json"]);
+    let v: Value = serde_json::from_str(&s.stdout).unwrap();
+    assert_eq!(v["status"], "committed");
+}
+
+#[test]
+fn run_aborts_on_failure_and_ephemeral_success() {
+    let dir = temp_workspace();
+
+    // Failure: child code propagates, shadow changes are discarded.
+    let o = run_in(
+        dir.path(),
+        &[
+            "run",
+            "--backend",
+            "copy",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "printf partial > stray.txt; exit 9",
+        ],
+    );
+    assert_eq!(o.code, 9, "child exit code must propagate: {}", o.stderr);
+    let r: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(r["exit_code"], 9);
+    assert!(!dir.path().join("stray.txt").exists());
+    let tx_id = r["tx_id"].as_str().unwrap();
+    let s = run_in(dir.path(), &["status", tx_id, "--json"]);
+    let v: Value = serde_json::from_str(&s.stdout).unwrap();
+    assert_eq!(v["status"], "aborted");
+
+    // Ephemeral clean success: receipt kept, host untouched, exit 0.
+    let o2 = run_in(
+        dir.path(),
+        &[
+            "run",
+            "--backend",
+            "copy",
+            "--ephemeral",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "printf ephemeral > eph.txt",
+        ],
+    );
+    assert_eq!(o2.code, 0, "ephemeral run failed: {}", o2.stderr);
+    let r2: Value = serde_json::from_str(&o2.stdout).unwrap();
+    assert_eq!(r2["exit_code"], 0);
+    assert_eq!(r2["changed_files"][0]["path"], "eph.txt");
+    assert!(!dir.path().join("eph.txt").exists());
+    let tx_id2 = r2["tx_id"].as_str().unwrap();
+    let s2 = run_in(dir.path(), &["status", tx_id2, "--json"]);
+    let v2: Value = serde_json::from_str(&s2.stdout).unwrap();
+    assert_eq!(v2["status"], "aborted");
+}
+
+#[test]
+fn run_reports_conflict_and_preserves_host_bytes() {
+    let dir = temp_workspace();
+    let readme = dir.path().join("README.md");
+    write(&readme, "base\n");
+    let host_path = readme.to_string_lossy().to_string();
+
+    let o = run_in_env(
+        dir.path(),
+        &[
+            "run",
+            "--backend",
+            "copy",
+            "--",
+            "sh",
+            "-c",
+            "printf 'shadow\\n' > README.md; printf 'host\\n' > \"$HOST_README\"",
+        ],
+        &[("HOST_README", &host_path)],
+    );
+    assert_eq!(
+        o.code, 3,
+        "conflict must exit 3: stdout={} stderr={}",
+        o.stdout, o.stderr
+    );
+    assert_eq!(read(&readme), "host\n");
+    assert!(o.stdout.contains("conflict=yes"), "{}", o.stdout);
+    assert!(o.stdout.contains("status=conflict"), "{}", o.stdout);
+}
