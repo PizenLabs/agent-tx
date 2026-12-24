@@ -211,8 +211,7 @@ composition of them.
 | `tx abort <tx-id>` | Remove the shadow, mark aborted, keep receipts |
 | `tx receipt <tx-id> [--seq <n>]` | Read a recorded execution receipt (latest when `--seq` is omitted) |
 
-`<tx-id>` is resolved against `./.agent-tx/`; it may also be a path to a
-transaction directory. `tx commit --dry-run` never mutates the host and exits
+`<tx-id>` is resolved against `./.agent-tx/`. `tx commit --dry-run` never mutates the host and exits
 `0` even when it reports conflicts; a real `tx commit` exits `3` on conflict.
 `tx status`’s `commands_executed` counts recorded receipts, including blocked
 attempts.
@@ -563,6 +562,11 @@ Environment overrides: `OHGO_AGENT_TX=1|0`, `OHGO_AGENT_TX_MODE`,
 `OHGO_TX_AUTO_APPLY`, `OHGO_TX_BIN`, `OHGO_TX_POLICY`, `OHGO_TX_BACKEND`.
 
 ## Architecture
+
+> For the full design — crate boundaries, data model, workspace scanning,
+> backend mechanics, supervisor internals, the commit protocol, concurrency
+> behavior, and the testing map — see
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 Four crates, with a hard boundary between control and data:
 
