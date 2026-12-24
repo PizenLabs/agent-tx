@@ -8,6 +8,11 @@ on:
 permissions:
   contents: write
 
+# One release per tag; never cancel a tag run mid-publish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -15,6 +20,7 @@ jobs:
   verify:
     name: verify tag matches workspace version
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
       version: ${{ steps.check.outputs.version }}
     steps:
@@ -39,26 +45,45 @@ jobs:
   build:
     name: build (${{ matrix.target }})
     needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-gnu
             archive: agent-tx-linux-x86_64.tar.gz
-          - os: macos-26
-            target: aarch64-apple-darwin
+          # macOS artifacts are cross-compiled on Linux with Zig. Hosted
+          # macos-26 runners are capacity-constrained and stalled releases.
+          - target: aarch64-apple-darwin
             archive: agent-tx-macos-aarch64.tar.gz
-          - os: macos-26
-            target: x86_64-apple-darwin
+          - target: x86_64-apple-darwin
             archive: agent-tx-macos-x86_64.tar.gz
-    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - run: cargo build --locked --release -p tx-cli --target ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install Zig
+        if: contains(matrix.target, 'apple-darwin')
+        uses: mlugg/setup-zig@v2
+      - name: Install cargo-zigbuild
+        if: contains(matrix.target, 'apple-darwin')
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [[ "$TARGET" == *-apple-darwin ]]; then
+            MACOSX_DEPLOYMENT_TARGET=11.0 cargo zigbuild --locked --release -p tx-cli --target "$TARGET"
+          else
+            cargo build --locked --release -p tx-cli --target "$TARGET"
+          fi
       - run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/tx" dist/
@@ -76,6 +101,7 @@ jobs:
     name: publish to crates.io
     needs: [verify, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       VERSION: ${{ needs.verify.outputs.version }}
     steps:
@@ -98,6 +124,7 @@ jobs:
     name: github release
     needs: [build, publish]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v8
         with:

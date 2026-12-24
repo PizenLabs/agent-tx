@@ -1,5 +1,8 @@
 name: CI
 
+# Tier 1 fast gate: every pull_request and push runs on Linux only.
+# Darwin coverage lives in .github/workflows/macos.yml (main, schedule or
+# workflow_dispatch), so PRs never wait on the capacity-constrained macOS pool.
 on:
   push:
     branches: [main]
@@ -9,10 +12,11 @@ on:
 permissions:
   contents: read
 
-# Avoid piling up queued runs (and macOS runner demand) on rapid pushes.
+# Cancel superseded runs on the same branch/PR so rapid pushes never build a
+# queue. Release tags are handled by release.yml, which does not cancel.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,6 +24,7 @@ env:
 jobs:
   fmt:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -29,33 +34,31 @@ jobs:
 
   clippy:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
 
-  test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        # Pin the Apple silicon image explicitly instead of floating with
-        # macos-latest, which tracks macOS 26 on arm64.
-        os: [ubuntu-latest, macos-26]
-    runs-on: ${{ matrix.os }}
+  test-linux:
+    name: test-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked --all-targets
+      # `cargo test --all` compiles and runs every workspace test target; a
+      # separate `cargo build --all-targets` only repeated that work.
       - run: cargo test --locked --all
 
   msrv:
     name: msrv (1.89)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master

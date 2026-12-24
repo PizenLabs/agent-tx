@@ -1,0 +1,44 @@
+name: macOS
+
+# Tier 2 Darwin verification. Hosted arm64 macOS runners are scarce, so they
+# stay off pull_request. Run only on main pushes that touch code, a weekly
+# schedule during off-peak hours, or a manual dispatch before a release.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".gitignore"
+      - ".github/**"
+  # Weekly on Monday at 04:00 UTC: off-peak and bounded quota.
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Supersede any queued or running Darwin run on the same ref (including the
+# scheduled run) so consecutive pushes cancel instead of queueing.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-macos:
+    name: test-macos
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Darwin-only smoke: `auto` selects the APFS/clonefile backend on macOS.
+      # The full logic suite runs in the Linux Tier 1 gate; only this test
+      # target is built here instead of every workspace target.
+      - run: cargo test --locked -p tx-cli --test integration auto_backend_begins_and_isolates -- --exact

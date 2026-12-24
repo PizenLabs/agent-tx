@@ -54,6 +54,14 @@ the branch and tag atomically. Pushing the tag triggers
 version, publishes the crates to crates.io, and creates the GitHub release.
 The repository secret `CARGO_REGISTRY_TOKEN` must be configured.
 
+## CI
+
+Pull requests and pushes to `main` run the Linux gate in
+`.github/workflows/ci.yml` (`fmt`, `clippy`, `msrv`, `test-linux`). Darwin
+verification runs in `.github/workflows/macos.yml` weekly, on `main` pushes
+that touch code, and via `workflow_dispatch`; macOS release binaries are
+cross-compiled on Linux with `cargo-zigbuild`.
+
 ## License
 
 By contributing, you agree that your contributions are licensed under the
