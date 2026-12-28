@@ -9,7 +9,7 @@ use tx_core::lock::TxLock;
 use tx_core::manifest::Manifest;
 use tx_core::store::{TxStatus, TxStore};
 
-use crate::commands::common::{create_tx_id, ignore_agent_tx};
+use crate::commands::common::{create_tx_id, ignore_agent_tx, unix_now, write_meta, TxMeta};
 use crate::output::emit_json;
 use crate::BeginArgs;
 
@@ -22,7 +22,22 @@ pub struct BeginOutcome {
 }
 
 pub fn run(args: &BeginArgs, json_out: bool) -> Result<i32> {
-    let outcome = begin_transaction(&args.dir, args.policy.as_deref(), &args.backend, None)?;
+    let task = args
+        .task
+        .clone()
+        .or_else(|| std::env::var("TX_TASK_ID").ok().filter(|s| !s.is_empty()));
+    let owner = args
+        .owner
+        .clone()
+        .or_else(|| std::env::var("TX_OWNER").ok().filter(|s| !s.is_empty()));
+    let outcome = begin_transaction(
+        &args.dir,
+        args.policy.as_deref(),
+        &args.backend,
+        None,
+        task.as_deref(),
+        owner.as_deref(),
+    )?;
     print_outcome(&outcome, json_out);
     Ok(0)
 }
@@ -48,6 +63,8 @@ pub fn begin_transaction(
     policy_path: Option<&Path>,
     backend_name: &str,
     timeout_sec: Option<u64>,
+    task: Option<&str>,
+    owner: Option<&str>,
 ) -> Result<BeginOutcome> {
     let source = dir
         .canonicalize()
@@ -153,11 +170,31 @@ pub fn begin_transaction(
         TxStatus::Active,
         backend.name(),
     )?;
+    if task.is_some() || owner.is_some() {
+        store.set_association(&tx_id, task, owner)?;
+    }
+    let created_at = store
+        .get(&tx_id)?
+        .map(|r| r.created_at)
+        .unwrap_or_else(unix_now);
+    let meta = TxMeta {
+        tx_id: tx_id.clone(),
+        state: "pending".to_string(),
+        backend: backend.name().to_string(),
+        created_at: Some(created_at),
+        updated_at: Some(created_at),
+        task: task.map(str::to_string),
+        owner: owner.map(str::to_string),
+        ..TxMeta::default()
+    };
+    // Metadata is best-effort lightweight audit state; the DB remains the
+    // authoritative index.
+    let _ = write_meta(&tx_dir, &meta);
 
     Ok(BeginOutcome {
         tx_id,
         backend: backend.name().to_string(),
         workspace: source,
-        file_count: base_manifest.files.len(),
+        file_count: base_manifest.entry_count(),
     })
 }

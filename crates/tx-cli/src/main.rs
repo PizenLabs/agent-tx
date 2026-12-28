@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use commands::{abort, begin, checkpoint, commit, diff, exec, receipt, rollback, status};
+use commands::{abort, begin, checkpoint, commit, diff, exec, gc, list, receipt, rollback, status};
 
 #[derive(Parser)]
 #[command(
@@ -50,6 +50,11 @@ enum Command {
     Abort(AbortArgs),
     /// Read a recorded execution receipt.
     Receipt(ReceiptArgs),
+    /// List transactions in this workspace.
+    List(ListArgs),
+    /// Reclaim shadow payloads for terminal (and explicitly forced stale pending) transactions.
+    #[command(alias = "prune")]
+    Gc(GcArgs),
 }
 
 #[derive(clap::Args)]
@@ -73,6 +78,14 @@ struct RunArgs {
     /// Override the policy timeout for this run, in seconds.
     #[arg(long, value_name = "SECONDS")]
     timeout_sec: Option<u64>,
+
+    /// Optional task/window association recorded on the transaction.
+    #[arg(long, value_name = "ID")]
+    task: Option<String>,
+
+    /// Optional owner association recorded on the transaction.
+    #[arg(long, value_name = "NAME")]
+    owner: Option<String>,
 
     /// The command to run. Everything after `--` is taken verbatim.
     #[arg(
@@ -98,6 +111,14 @@ struct BeginArgs {
     /// Isolation backend: auto, apfs, overlay, worktree or copy.
     #[arg(long, value_name = "BACKEND", default_value = "auto")]
     backend: String,
+
+    /// Optional task/window association recorded on the transaction.
+    #[arg(long, value_name = "ID")]
+    task: Option<String>,
+
+    /// Optional owner association recorded on the transaction.
+    #[arg(long, value_name = "NAME")]
+    owner: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -187,6 +208,51 @@ struct ReceiptArgs {
     seq: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum ListState {
+    #[value(alias = "active")]
+    Pending,
+    Committed,
+    Aborted,
+    All,
+}
+
+#[derive(clap::Args)]
+struct ListArgs {
+    /// Workspace directory (defaults to the current directory).
+    #[arg(value_name = "DIR", default_value = ".")]
+    dir: PathBuf,
+
+    /// Filter by transaction state (default: all).
+    #[arg(long, value_enum, default_value = "all")]
+    state: ListState,
+}
+
+#[derive(clap::Args)]
+struct GcArgs {
+    /// Workspace directory (defaults to the current directory).
+    #[arg(value_name = "DIR", default_value = ".")]
+    dir: PathBuf,
+
+    /// Report what would be reclaimed without deleting anything.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Reclaim stale pending transactions older than this duration
+    /// (e.g. 30m, 24h, 7d, or seconds).
+    #[arg(long, visible_alias = "ttl", value_name = "DURATION")]
+    older_than: Option<String>,
+
+    /// Opt in to reclaiming pending transactions (with --older-than).
+    #[arg(long)]
+    pending: bool,
+
+    /// Explicitly allow reclaiming pending transactions (all ages if
+    /// --older-than is omitted).
+    #[arg(long)]
+    force: bool,
+}
+
 fn main() {
     let code = match run(Cli::parse()) {
         Ok(code) => code,
@@ -212,5 +278,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         Command::Commit(a) => commit::run(&a, cli.json),
         Command::Abort(a) => abort::run(&a, cli.json),
         Command::Receipt(a) => receipt::run(&a, cli.json),
+        Command::List(a) => list::run(&a, cli.json),
+        Command::Gc(a) => gc::run(&a, cli.json),
     }
 }
