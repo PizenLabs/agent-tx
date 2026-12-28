@@ -109,28 +109,6 @@ pub fn ignore_agent_tx(source: &Path) {
     let _ = std::fs::write(&info, updated);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn date_algorithm_matches_known_epoch() {
-        // Day 0 of the Unix epoch is 1970-01-01.
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(1), (1970, 1, 2));
-        // 1970 (365) + 1971 (365) + 1972 (366, leap) = 1096 days.
-        assert_eq!(civil_from_days(365), (1971, 1, 1));
-        assert_eq!(civil_from_days(1096), (1973, 1, 1));
-    }
-
-    #[test]
-    fn pad_widths() {
-        assert_eq!(pad(1), "001");
-        assert_eq!(pad(42), "042");
-        assert_eq!(pad(1000), "1000");
-    }
-}
-
 /// Unix timestamp in seconds.
 pub fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -309,4 +287,26 @@ pub fn update_meta_state(
     }
     meta.updated_at = Some(now);
     write_meta(tx_dir, &meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn date_algorithm_matches_known_epoch() {
+        // Day 0 of the Unix epoch is 1970-01-01.
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(1), (1970, 1, 2));
+        // 1970 (365) + 1971 (365) + 1972 (366, leap) = 1096 days.
+        assert_eq!(civil_from_days(365), (1971, 1, 1));
+        assert_eq!(civil_from_days(1096), (1973, 1, 1));
+    }
+
+    #[test]
+    fn pad_widths() {
+        assert_eq!(pad(1), "001");
+        assert_eq!(pad(42), "042");
+        assert_eq!(pad(1000), "1000");
+    }
 }
