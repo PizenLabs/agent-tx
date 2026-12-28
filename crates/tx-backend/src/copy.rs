@@ -1,4 +1,5 @@
-//! The universal fallback: a plain recursive copy.
+//! The universal fallback: recursive copy with CoW/reflink acceleration when
+//! the host filesystem supports it.
 
 use std::path::Path;
 
@@ -15,16 +16,16 @@ impl WorkspaceBackend for CopyBackend {
     }
 
     fn prepare(&self, source: &Path, shadow: &Path, excludes: &[String]) -> Result<()> {
-        copy_tree(source, shadow, excludes, false)
+        copy_tree(source, shadow, excludes, true)
     }
 
     fn checkpoint(&self, shadow: &Path, cp_dir: &Path) -> Result<()> {
-        copy_tree(shadow, cp_dir, &[], false)
+        copy_tree(shadow, cp_dir, &[], true)
     }
 
     fn rollback(&self, shadow: &Path, target_dir: &Path) -> Result<()> {
         clear_dir(shadow)?;
-        copy_tree(target_dir, shadow, &[], false)
+        copy_tree(target_dir, shadow, &[], true)
     }
 
     fn cleanup(&self, shadow: &Path) -> Result<()> {

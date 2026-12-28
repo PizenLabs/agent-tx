@@ -85,6 +85,14 @@ impl TxPaths {
     pub fn receipts_dir(&self) -> PathBuf {
         self.tx_dir.join("receipts")
     }
+
+    pub fn cache_dir(&self) -> PathBuf {
+        self.tx_dir.join("cache")
+    }
+
+    pub fn shadow_manifest_cache(&self) -> PathBuf {
+        self.cache_dir().join("shadow-manifest.json")
+    }
 }
 
 fn lookup_in_db(state_db: &Path, id: &str) -> Result<PathBuf> {
@@ -98,7 +106,15 @@ fn lookup_in_db(state_db: &Path, id: &str) -> Result<PathBuf> {
 
 fn read_source(tx_dir: &Path) -> Result<PathBuf> {
     let marker = tx_dir.join("source");
-    let text = std::fs::read_to_string(&marker)
-        .with_context(|| format!("reading {}", marker.display()))?;
-    Ok(PathBuf::from(text.trim()))
+    let text = std::fs::read_to_string(&marker).with_context(|| {
+        format!(
+            "reading source marker {} (transaction record is incomplete or corrupt)",
+            marker.display()
+        )
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("source marker {} is empty", marker.display());
+    }
+    Ok(PathBuf::from(trimmed))
 }

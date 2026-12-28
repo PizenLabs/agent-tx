@@ -3,8 +3,10 @@
 use anyhow::{Context, Result};
 use serde_json::json;
 use tx_core::lock::TxLock;
+use tx_core::manifest::DiffStats;
 use tx_core::store::TxStatus;
 
+use crate::commands::common::update_meta_state;
 use crate::ctx::TxContext;
 use crate::output::emit_json;
 use crate::AbortArgs;
@@ -44,6 +46,17 @@ pub fn abort_transaction(tx_id: &str) -> Result<AbortOutcome> {
 
     let _lock = TxLock::acquire_exclusive(&ctx.paths.lock_path())?;
 
+    // Snapshot the discarded change summary for `tx list` before removing
+    // the shadow. Best-effort: a corrupt shadow must not block abort.
+    let summary = if ctx.paths.shadow().is_dir() {
+        ctx.changed_files().ok().map(|changes| {
+            let stats = DiffStats::from_changes(&changes);
+            (stats.total(), stats.typechanges())
+        })
+    } else {
+        None
+    };
+
     ctx.backend.cleanup(&ctx.paths.shadow())?;
 
     // Discard snapshots; keep base_manifest.json, policy.yaml, source marker
@@ -52,6 +65,15 @@ pub fn abort_transaction(tx_id: &str) -> Result<AbortOutcome> {
     let _ = std::fs::remove_dir_all(ctx.paths.checkpoints_dir());
 
     ctx.store()?.set_status(ctx.id(), TxStatus::Aborted)?;
+    let (files_changed, typechanges) = summary.unwrap_or((0, 0));
+    let _ = update_meta_state(
+        &ctx.paths.tx_dir,
+        ctx.id(),
+        "aborted",
+        ctx.backend.name(),
+        files_changed,
+        typechanges,
+    );
 
     Ok(AbortOutcome {
         tx_id: id,

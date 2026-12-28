@@ -24,19 +24,31 @@ pub fn run(args: &DiffArgs, json_out: bool) -> Result<i32> {
             "changed_files": changes,
         }));
     } else if args.stat {
-        println!(
-            "{} files changed ({} added, {} modified, {} deleted)",
-            stats.total(),
-            stats.added,
-            stats.modified,
-            stats.deleted
-        );
+        if stats.typechanges() > 0 {
+            println!(
+                "{} files changed ({} added, {} modified, {} deleted, {} typechanged)",
+                stats.total(),
+                stats.added,
+                stats.modified,
+                stats.deleted,
+                stats.typechanges()
+            );
+        } else {
+            println!(
+                "{} files changed ({} added, {} modified, {} deleted)",
+                stats.total(),
+                stats.added,
+                stats.modified,
+                stats.deleted
+            );
+        }
     } else {
         for change in &changes {
             let op = match change.op {
                 FileOp::Add => "A",
                 FileOp::Modify => "M",
                 FileOp::Delete => "D",
+                FileOp::TypeChange => "T",
             };
             println!("{op} {}", change.path);
         }

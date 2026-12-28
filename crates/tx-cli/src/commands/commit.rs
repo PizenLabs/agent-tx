@@ -11,17 +11,23 @@
 //! failure after the first mutation restores every applied file from backup
 //! and removes directories created for additions; if restoration itself
 //! fails, the backup location is reported.
+//!
+//! Commit deliberately recomputes both shadow and host manifests without the
+//! manifest hash cache: conflict detection must never trust stale mtime/size
+//! metadata.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde_json::json;
+use tx_core::fsutil::symlink_stays_within;
 use tx_core::lock::TxLock;
-use tx_core::manifest::{diff_manifests, FileChange, FileEntry, FileOp, Manifest};
+use tx_core::manifest::{diff_manifests, DiffStats, EntryKind, FileChange, Manifest};
 use tx_core::sha256_file;
 use tx_core::store::TxStatus;
 
+use crate::commands::common::update_meta_state;
 use crate::ctx::TxContext;
 use crate::output::emit_json;
 use crate::CommitArgs;
@@ -80,6 +86,25 @@ pub fn run(args: &CommitArgs, json_out: bool) -> Result<i32> {
     Ok(outcome.exit_code)
 }
 
+#[derive(Debug, Clone)]
+enum After {
+    File,
+    Symlink(PathBuf),
+    Delete,
+}
+
+struct Target {
+    change: FileChange,
+    rel: PathBuf,
+    target: PathBuf,
+    after: After,
+}
+
+enum Backup {
+    File(PathBuf),
+    Link(PathBuf),
+}
+
 pub fn commit_transaction(tx_id: &str, dry_run: bool, force: bool) -> Result<CommitOutcome> {
     let cwd = std::env::current_dir().context("reading cwd")?;
     let ctx = TxContext::load(tx_id, &cwd)?;
@@ -88,8 +113,10 @@ pub fn commit_transaction(tx_id: &str, dry_run: bool, force: bool) -> Result<Com
     }
     let _lock = TxLock::acquire_exclusive(&ctx.paths.lock_path())?;
 
-    let shadow = ctx.shadow_manifest()?;
-    let host = ctx.host_manifest()?;
+    // Re-verify every hash: never consult the manifest cache for conflict
+    // detection or for the commit plan.
+    let shadow = ctx.shadow_manifest_fresh()?;
+    let host = ctx.host_manifest_fresh()?;
     let shadow_changes = diff_manifests(&ctx.base_manifest, &shadow);
     let conflicts = conflicting_paths(&ctx.base_manifest, &shadow, &host);
 
@@ -121,20 +148,56 @@ pub fn commit_transaction(tx_id: &str, dry_run: bool, force: bool) -> Result<Com
     let source = ctx.paths.source.clone();
 
     // Validate and resolve every target before touching the host.
-    let mut targets: Vec<(FileChange, PathBuf)> = Vec::with_capacity(shadow_changes.len());
+    let mut targets: Vec<Target> = Vec::with_capacity(shadow_changes.len());
     for change in &shadow_changes {
         let rel = safe_rel_path(&change.path)?;
-        let target = validate_target(&source, &rel)?;
+        let after_kind = shadow.entry_kind(&change.path);
+        // Only a symlink that was already tracked as a symlink in both base
+        // and host may be manipulated as a leaf. Any other host symlink is an
+        // escape hazard and is refused before mutation.
+        let expected_leaf_symlink = ctx.base_manifest.symlinks.contains_key(&change.path)
+            && host.symlinks.contains_key(&change.path);
+        let target = validate_target(&source, &rel, expected_leaf_symlink)?;
         check_parent_writable(&target)?;
-        if matches!(change.op, FileOp::Add | FileOp::Modify) {
-            let src = shadow_dir.join(&rel);
-            let md = std::fs::symlink_metadata(&src)
-                .with_context(|| format!("reading shadow file {}", src.display()))?;
-            if !md.file_type().is_file() {
-                bail!("shadow path {} is not a regular file", src.display());
+        let after = match after_kind {
+            Some(EntryKind::File) => {
+                let src = shadow_dir.join(&rel);
+                let md = std::fs::symlink_metadata(&src)
+                    .with_context(|| format!("reading shadow file {}", src.display()))?;
+                if !md.file_type().is_file() {
+                    bail!("shadow path {} is not a regular file", src.display());
+                }
+                After::File
             }
-        }
-        targets.push((change.clone(), target));
+            Some(EntryKind::Symlink) => {
+                let src = shadow_dir.join(&rel);
+                let md = std::fs::symlink_metadata(&src)
+                    .with_context(|| format!("reading shadow symlink {}", src.display()))?;
+                if !md.file_type().is_symlink() {
+                    bail!(
+                        "shadow path {} is tracked as a symlink but is not one",
+                        src.display()
+                    );
+                }
+                let link = std::fs::read_link(&src)
+                    .with_context(|| format!("reading symlink {}", src.display()))?;
+                if !symlink_stays_within(&change.path, &link) {
+                    bail!(
+                        "refusing unsafe symlink {} -> {}",
+                        change.path,
+                        link.display()
+                    );
+                }
+                After::Symlink(link)
+            }
+            None => After::Delete,
+        };
+        targets.push(Target {
+            change: change.clone(),
+            rel,
+            target,
+            after,
+        });
     }
 
     // Stage new contents and backups into a private dir under the transaction
@@ -146,28 +209,26 @@ pub fn commit_transaction(tx_id: &str, dry_run: bool, force: bool) -> Result<Com
         .join(format!("commit-work-{}", std::process::id()));
     let stage_dir = work.join("stage");
     let backup_dir = work.join("backup");
-    if let Err(e) = (|| -> Result<()> {
+    let backups = match (|| -> Result<Vec<Option<Backup>>> {
         std::fs::create_dir_all(&stage_dir)?;
         std::fs::create_dir_all(&backup_dir)?;
         prepare_stage_and_backup(&targets, &shadow_dir, &stage_dir, &backup_dir)
     })() {
-        let _ = std::fs::remove_dir_all(&work);
-        return Err(e.context("staging commit; host workspace untouched"));
-    }
+        Ok(backups) => backups,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&work);
+            return Err(e.context("staging commit; host workspace untouched"));
+        }
+    };
 
     // Narrow the race window: re-walk the host after staging and refuse on
     // any changed path before applying anything.
     if !force {
-        let host_now = ctx.host_manifest()?;
+        let host_now = ctx.host_manifest_fresh()?;
         let mut raced = Vec::new();
-        for (change, _) in &targets {
-            let path = &change.path;
-            let same = match (host_now.files.get(path), host.files.get(path)) {
-                (Some(a), Some(b)) => a.sha256 == b.sha256,
-                (None, None) => true,
-                _ => false,
-            };
-            if !same {
+        for target in &targets {
+            let path = &target.change.path;
+            if manifest_entry(&host_now, path) != manifest_entry(&host, path) {
                 raced.push(path.clone());
             }
         }
@@ -190,36 +251,43 @@ pub fn commit_transaction(tx_id: &str, dry_run: bool, force: bool) -> Result<Com
     let mut applied: Vec<Applied> = Vec::new();
     let mut conflict_path: Option<String> = None;
     let apply_result: Result<()> = (|| {
-        for (change, target) in &targets {
+        for (target, backup) in targets.iter().zip(backups) {
+            let change = &target.change;
             let rel = safe_rel_path(&change.path)?;
-            if !force && !host_matches_snapshot(target, &change.path, &host) {
+            if !force && !host_matches_snapshot(&target.target, &change.path, &host) {
                 conflict_path = Some(change.path.clone());
                 return Ok(());
             }
-            let staged = stage_dir.join(&rel);
-            let backup = backup_dir.join(&rel);
-            let existed = std::fs::symlink_metadata(target).is_ok();
-            let backup_opt = if existed { Some(backup.clone()) } else { None };
-            let created_dirs = match change.op {
-                FileOp::Add | FileOp::Modify => {
-                    let created = create_parent_dirs(target, &source)?;
-                    if let Err(e) = replace_with_staged(target, &staged) {
+            let existed = std::fs::symlink_metadata(&target.target).is_ok();
+            let created_dirs = match &target.after {
+                After::File => {
+                    let created = create_parent_dirs(&target.target, &source)?;
+                    let staged = stage_dir.join(&rel);
+                    if let Err(e) = replace_with_staged(&target.target, &staged) {
                         cleanup_created_dirs(&created);
                         return Err(e);
                     }
                     created
                 }
-                FileOp::Delete => {
+                After::Symlink(link) => {
+                    let created = create_parent_dirs(&target.target, &source)?;
+                    if let Err(e) = replace_with_symlink(&target.target, link) {
+                        cleanup_created_dirs(&created);
+                        return Err(e);
+                    }
+                    created
+                }
+                After::Delete => {
                     if existed {
-                        std::fs::remove_file(target)
-                            .with_context(|| format!("removing {}", target.display()))?;
+                        std::fs::remove_file(&target.target)
+                            .with_context(|| format!("removing {}", target.target.display()))?;
                     }
                     Vec::new()
                 }
             };
             applied.push(Applied {
-                target: target.clone(),
-                backup: backup_opt,
+                target: target.target.clone(),
+                backup,
                 created_dirs,
             });
         }
@@ -273,6 +341,16 @@ pub fn commit_transaction(tx_id: &str, dry_run: bool, force: bool) -> Result<Com
         };
     }
 
+    let stats = DiffStats::from_changes(&shadow_changes);
+    let _ = update_meta_state(
+        &ctx.paths.tx_dir,
+        ctx.id(),
+        "committed",
+        ctx.backend.name(),
+        stats.total(),
+        stats.typechanges(),
+    );
+
     let _ = std::fs::remove_dir_all(&work);
     let _ = ctx.backend.cleanup(&shadow_dir);
 
@@ -300,10 +378,10 @@ fn print_conflict(conflicts: &[String]) {
     println!("re-run with --force to overwrite host changes, or resolve them first");
 }
 
-/// One host file already mutated by the apply loop.
+/// One host path already mutated by the apply loop.
 struct Applied {
     target: PathBuf,
-    backup: Option<PathBuf>,
+    backup: Option<Backup>,
     created_dirs: Vec<PathBuf>,
 }
 
@@ -330,9 +408,9 @@ fn safe_rel_path(path: &str) -> Result<PathBuf> {
 }
 
 /// Verify that `rel` resolves inside `source` without traversing any symlink
-/// and, if it exists, that the leaf is a regular file. Returns the target
-/// host path.
-fn validate_target(source: &Path, rel: &Path) -> Result<PathBuf> {
+/// and, if it exists, that the leaf is a regular file (or, when explicitly
+/// expected, a symlink being replaced/deleted). Returns the target host path.
+fn validate_target(source: &Path, rel: &Path, allow_leaf_symlink: bool) -> Result<PathBuf> {
     let target = source.join(rel);
     let comps: Vec<_> = rel.components().collect();
     let mut cur = source.to_path_buf();
@@ -342,6 +420,9 @@ fn validate_target(source: &Path, rel: &Path) -> Result<PathBuf> {
         match std::fs::symlink_metadata(&cur) {
             Ok(md) => {
                 if md.file_type().is_symlink() {
+                    if is_leaf && allow_leaf_symlink {
+                        continue;
+                    }
                     bail!("refusing to traverse symlink {}", cur.display());
                 }
                 if is_leaf {
@@ -396,52 +477,72 @@ fn check_parent_writable(target: &Path) -> Result<()> {
 }
 
 /// Copy shadow contents and existing host files into the private work dir
-/// before any host mutation.
+/// before any host mutation. Symlink backups retain the raw link target.
 fn prepare_stage_and_backup(
-    targets: &[(FileChange, PathBuf)],
+    targets: &[Target],
     shadow_dir: &Path,
     stage_dir: &Path,
     backup_dir: &Path,
-) -> Result<()> {
-    for (change, target) in targets {
-        let rel = safe_rel_path(&change.path)?;
-        if matches!(change.op, FileOp::Add | FileOp::Modify) {
-            let src = shadow_dir.join(&rel);
-            let staged = stage_dir.join(&rel);
+) -> Result<Vec<Option<Backup>>> {
+    let mut backups = Vec::with_capacity(targets.len());
+    for target in targets {
+        let change = &target.change;
+        if matches!(target.after, After::File) {
+            let src = shadow_dir.join(&target.rel);
+            let staged = stage_dir.join(&target.rel);
             if let Some(parent) = staged.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::copy(&src, &staged)
                 .with_context(|| format!("staging {} from {}", change.path, src.display()))?;
         }
-        match std::fs::symlink_metadata(target) {
+        let backup = match std::fs::symlink_metadata(&target.target) {
             Ok(md) if md.file_type().is_file() => {
-                let backup = backup_dir.join(&rel);
+                let backup = backup_dir.join(&target.rel);
                 if let Some(parent) = backup.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::copy(target, &backup)
-                    .with_context(|| format!("backing up {}", target.display()))?;
+                std::fs::copy(&target.target, &backup)
+                    .with_context(|| format!("backing up {}", target.target.display()))?;
+                Some(Backup::File(backup))
             }
-            Ok(_) => bail!("refusing to touch non-regular file {}", target.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("inspecting {}", target.display())),
-        }
+            Ok(md) if md.file_type().is_symlink() => Some(Backup::Link(
+                std::fs::read_link(&target.target)
+                    .with_context(|| format!("reading {}", target.target.display()))?,
+            )),
+            Ok(_) => bail!(
+                "refusing to touch non-regular file {}",
+                target.target.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(e).with_context(|| format!("inspecting {}", target.target.display()))
+            }
+        };
+        backups.push(backup);
     }
-    Ok(())
+    Ok(backups)
 }
 
-/// Whether the current host file still matches the snapshot taken before
-/// staging. `expected == None` means the file must not exist.
+/// Whether the current host leaf still matches the snapshot captured before
+/// staging (kind and content). `None` means the path must not exist.
 fn host_matches_snapshot(target: &Path, path: &str, host: &Manifest) -> bool {
-    match host.files.get(path) {
-        Some(entry) => match std::fs::symlink_metadata(target) {
-            Ok(md) if md.file_type().is_file() => {
+    let md = std::fs::symlink_metadata(target);
+    match host.entry_kind(path) {
+        Some(EntryKind::File) => match (host.files.get(path), md) {
+            (Some(entry), Ok(md)) if md.file_type().is_file() => {
                 sha256_file(target).ok().as_deref() == Some(entry.sha256.as_str())
             }
             _ => false,
         },
-        None => std::fs::symlink_metadata(target).is_err(),
+        Some(EntryKind::Symlink) => match (host.symlinks.get(path), md) {
+            (Some(entry), Ok(md)) if md.file_type().is_symlink() => std::fs::read_link(target)
+                .ok()
+                .map(|t| t.to_string_lossy() == entry.target.as_str())
+                .unwrap_or(false),
+            _ => false,
+        },
+        None => md.is_err(),
     }
 }
 
@@ -511,13 +612,40 @@ fn replace_with_staged(target: &Path, staged: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Atomically replace `target` with a symlink via a temp symlink + rename.
+fn replace_with_symlink(target: &Path, link_target: &Path) -> Result<()> {
+    let parent = target.parent().context("target has no parent directory")?;
+    let name = target
+        .file_name()
+        .context("target has no file name")?
+        .to_string_lossy();
+    let tmp = parent.join(format!(".{name}.tx-{}.lnk.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(link_target, &tmp)
+            .with_context(|| format!("creating symlink {}", tmp.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = link_target;
+        bail!("committing symlinks requires Unix");
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("committing {}", target.display()));
+    }
+    Ok(())
+}
+
 /// Restore every applied change in reverse order. Attempts all entries and
 /// reports collected errors instead of stopping at the first failure.
 fn rollback_applied(applied: &[Applied]) -> Result<()> {
     let mut errors = Vec::new();
     for a in applied.iter().rev() {
         let res: Result<()> = match &a.backup {
-            Some(backup) => replace_with_staged(&a.target, backup),
+            Some(Backup::File(backup)) => replace_with_staged(&a.target, backup),
+            Some(Backup::Link(link)) => replace_with_symlink(&a.target, link),
             None => match std::fs::remove_file(&a.target) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -536,41 +664,39 @@ fn rollback_applied(applied: &[Applied]) -> Result<()> {
     }
 }
 
+/// Kind + content digest of a path in a manifest.
+fn manifest_entry(m: &Manifest, path: &str) -> Option<(EntryKind, String)> {
+    let kind = m.entry_kind(path)?;
+    let sha = m.entry_sha256(path)?;
+    Some((kind, sha))
+}
+
 /// Paths changed in *both* shadow and host (relative to base) whose results
-/// differ. Identical concurrent edits (same content, or both deleted) are not
-/// conflicts.
+/// differ. Identical concurrent edits (same kind and content, or both deleted)
+/// are not conflicts.
 fn conflicting_paths(base: &Manifest, shadow: &Manifest, host: &Manifest) -> Vec<String> {
     let paths: BTreeSet<String> = base
         .files
         .keys()
+        .chain(base.symlinks.keys())
         .chain(shadow.files.keys())
+        .chain(shadow.symlinks.keys())
         .chain(host.files.keys())
+        .chain(host.symlinks.keys())
         .cloned()
         .collect();
 
     let mut out = Vec::new();
     for path in paths {
-        let b = base.files.get(&path);
-        let s = shadow.files.get(&path);
-        let h = host.files.get(&path);
-        let s_changed = entry_differs(b, s);
-        let h_changed = entry_differs(b, h);
-        let s_eq_h = match (s, h) {
-            (Some(a), Some(b)) => a.sha256 == b.sha256,
-            (None, None) => true,
-            _ => false,
-        };
+        let b = manifest_entry(base, &path);
+        let s = manifest_entry(shadow, &path);
+        let h = manifest_entry(host, &path);
+        let s_changed = s != b;
+        let h_changed = h != b;
+        let s_eq_h = s == h;
         if s_changed && h_changed && !s_eq_h {
             out.push(path);
         }
     }
     out
-}
-
-fn entry_differs(a: Option<&FileEntry>, b: Option<&FileEntry>) -> bool {
-    match (a, b) {
-        (Some(x), Some(y)) => x.sha256 != y.sha256,
-        (None, Some(_)) | (Some(_), None) => true,
-        (None, None) => false,
-    }
 }

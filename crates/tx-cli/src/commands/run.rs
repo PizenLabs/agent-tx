@@ -16,11 +16,21 @@ use crate::RunArgs;
 
 pub fn run(args: &RunArgs, json_out: bool) -> Result<i32> {
     let cwd = std::env::current_dir().context("reading cwd")?;
+    let task = args
+        .task
+        .clone()
+        .or_else(|| std::env::var("TX_TASK_ID").ok().filter(|s| !s.is_empty()));
+    let owner = args
+        .owner
+        .clone()
+        .or_else(|| std::env::var("TX_OWNER").ok().filter(|s| !s.is_empty()));
     let began = begin::begin_transaction(
         &cwd,
         args.policy.as_deref(),
         &args.backend,
         args.timeout_sec,
+        task.as_deref(),
+        owner.as_deref(),
     )?;
     let tx_id = began.tx_id.as_str();
 

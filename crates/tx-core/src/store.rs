@@ -2,6 +2,7 @@
 //! status and the receipt sequence. Plain JSON files remain authoritative for
 //! manifest and receipt *content*; the database is an index over them.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -24,9 +25,18 @@ impl TxStatus {
         }
     }
 
+    /// Public listing name: active transactions are `pending`.
+    pub fn state_name(&self) -> &'static str {
+        match self {
+            TxStatus::Active => "pending",
+            TxStatus::Committed => "committed",
+            TxStatus::Aborted => "aborted",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "active" => Some(TxStatus::Active),
+            "active" | "pending" => Some(TxStatus::Active),
             "committed" => Some(TxStatus::Committed),
             "aborted" => Some(TxStatus::Aborted),
             _ => None,
@@ -41,6 +51,9 @@ pub struct TxRecord {
     pub status: TxStatus,
     pub backend: String,
     pub created_at: i64,
+    pub updated_at: i64,
+    pub task: Option<String>,
+    pub owner: Option<String>,
 }
 
 const SCHEMA: &str = "
@@ -50,7 +63,9 @@ CREATE TABLE IF NOT EXISTS transactions (
     status      TEXT NOT NULL,
     backend     TEXT NOT NULL,
     created_at  INTEGER NOT NULL,
-    updated_at  INTEGER NOT NULL
+    updated_at  INTEGER NOT NULL,
+    task        TEXT,
+    owner       TEXT
 );
 CREATE TABLE IF NOT EXISTS receipts (
     tx_id      TEXT NOT NULL,
@@ -116,6 +131,7 @@ impl TxStore {
         }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
+        ensure_columns(&conn)?;
         Ok(TxStore { conn })
     }
 
@@ -135,6 +151,18 @@ impl TxStore {
         Ok(())
     }
 
+    /// Record the optional task/owner association after insertion.
+    pub fn set_association(&self, id: &str, task: Option<&str>, owner: Option<&str>) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE transactions SET task = ?1, owner = ?2, updated_at = ?3 WHERE id = ?4",
+            (task, owner, now_unix(), id),
+        )?;
+        if n == 0 {
+            anyhow::bail!("no such transaction {id}");
+        }
+        Ok(())
+    }
+
     pub fn set_status(&self, id: &str, status: TxStatus) -> Result<()> {
         let n = self.conn.execute(
             "UPDATE transactions SET status = ?1, updated_at = ?2 WHERE id = ?3",
@@ -148,31 +176,29 @@ impl TxStore {
 
     pub fn get(&self, id: &str) -> Result<Option<TxRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, dir, status, backend, created_at FROM transactions WHERE id = ?1",
+            "SELECT id, dir, status, backend, created_at, updated_at, task, owner
+             FROM transactions WHERE id = ?1",
         )?;
-        let mut rows = stmt.query_map([id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
-        })?;
+        let mut rows = stmt.query_map([id], row_to_record)?;
         match rows.next() {
-            Some(Ok((id, dir, status, backend, created_at))) => {
-                let status = TxStatus::parse(&status).unwrap_or(TxStatus::Active);
-                Ok(Some(TxRecord {
-                    id,
-                    dir,
-                    status,
-                    backend,
-                    created_at,
-                }))
-            }
+            Some(Ok(record)) => Ok(Some(record)),
             Some(Err(e)) => Err(e.into()),
             None => Ok(None),
         }
+    }
+
+    /// All transactions ordered deterministically by `(created_at, id)`.
+    pub fn list(&self) -> Result<Vec<TxRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, dir, status, backend, created_at, updated_at, task, owner
+             FROM transactions ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_record)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn record_receipt(&self, tx_id: &str, seq: u32, json_path: &str) -> Result<()> {
@@ -209,6 +235,53 @@ impl TxStore {
             .unwrap_or(0);
         Ok(n as u32)
     }
+}
+
+fn ensure_columns(conn: &Connection) -> std::result::Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare("PRAGMA table_info(transactions)")?;
+    let cols: HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    for (col, ddl) in [
+        ("task", "ALTER TABLE transactions ADD COLUMN task TEXT"),
+        ("owner", "ALTER TABLE transactions ADD COLUMN owner TEXT"),
+    ] {
+        if !cols.contains(col) {
+            match conn.execute(ddl, []) {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("duplicate column") => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<TxRecord> {
+    let id: String = row.get(0)?;
+    let dir: String = row.get(1)?;
+    let status_raw: String = row.get(2)?;
+    let status = TxStatus::parse(&status_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("corrupt transaction record {id}: unknown status {status_raw:?}"),
+            )),
+        )
+    })?;
+    Ok(TxRecord {
+        id,
+        dir,
+        status,
+        backend: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+        task: row.get(6)?,
+        owner: row.get(7)?,
+    })
 }
 
 fn now_unix() -> i64 {

@@ -58,6 +58,7 @@ pub fn run(args: &ExecArgs, json_out: bool) -> Result<i32> {
                 tx_core::manifest::FileOp::Add => "A",
                 tx_core::manifest::FileOp::Modify => "M",
                 tx_core::manifest::FileOp::Delete => "D",
+                tx_core::manifest::FileOp::TypeChange => "T",
             };
             println!("  {op} {}", change.path);
         }
