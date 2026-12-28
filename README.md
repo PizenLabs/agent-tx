@@ -210,11 +210,34 @@ composition of them.
 | `tx commit <tx-id> [--dry-run] [--force]` | Apply shadow changes atomically to the host, refusing on conflict |
 | `tx abort <tx-id>` | Remove the shadow, mark aborted, keep receipts |
 | `tx receipt <tx-id> [--seq <n>]` | Read a recorded execution receipt (latest when `--seq` is omitted) |
+| `tx list [dir] [--state pending\|committed\|aborted\|all]` | Deterministic transaction inventory (id, state, age, changes, typechanges, disk bytes, task/owner) |
+| `tx gc [dir] [--dry-run] [--older-than <duration>] [--pending] [--force]` | Reclaim terminal shadow/base payloads while preserving receipts and metadata; pending requires explicit opt-in or `--force` |
 
 `<tx-id>` is resolved against `./.agent-tx/`. `tx commit --dry-run` never mutates the host and exits
 `0` even when it reports conflicts; a real `tx commit` exits `3` on conflict.
 `tx status`’s `commands_executed` counts recorded receipts, including blocked
 attempts.
+
+`tx list` orders transactions deterministically by `(created_at, id)` and
+reports `active` transactions as `state: "pending"` (`--state pending` filters
+them; `--state all` is the default). `files_changed` is the current
+base-to-shadow diff for pending transactions and the recorded terminal summary
+for committed/aborted transactions; `typechanges` counts kind changes between
+regular files and internal symlinks. Optional task/owner associations are
+recorded by `tx begin --task <id> --owner <name>` (or `tx run` with the same
+flags / `TX_TASK_ID` and `TX_OWNER` environment variables) and are always
+present as `task`/`owner` keys in JSON, `null` when unset.
+
+`tx gc` reclaims `shadow/`, `base/`, `checkpoints/`, `cache/`, and interrupted
+`commit-work-*` payloads for `committed` and `aborted` transactions. Receipts
+(`receipts/`), `base_manifest.json`, `policy.yaml`, `source`, and `meta.json`
+are preserved so `tx status`, `tx receipt`, and `tx list` keep working. Pending
+transactions are never reclaimed by default: pass `--older-than <duration>`
+(alone or with `--pending`) to target stale pending work, or `--force` to allow
+all pending transactions (still age-gated when `--older-than` is also given).
+A reclaimed pending transaction is transitioned to `aborted` so its removed
+shadow can never be committed as a mass delete. `tx gc --dry-run --json`
+reports the same plan and byte counts without deleting anything.
 
 ```sh
 $ tx begin .
@@ -267,6 +290,8 @@ with a conflict object.
 | `tx commit --dry-run` | `tx_id`, `dry_run: true`, `would_apply`, `conflicts` |
 | `tx commit` | success: `tx_id`, `status: "committed"`, `applied`, `forced`; conflict: `tx_id`, `status: "conflict"`, `conflicts` |
 | `tx abort` | `tx_id`, `status: "aborted"` |
+| `tx list` | `schema_version: 1`, `transactions: [{id, state, backend, created_at, created_at_iso, age_seconds, files_changed, typechanges, disk_bytes, task, owner}]` (plus `error` for missing/corrupt records) |
+| `tx gc` | `schema_version: 1`, `dry_run`, `reclaimed_bytes`, `transactions: [{id, state, action, reclaimed_bytes, purged, reason?}]` |
 
 > Place `--json` **before** the `--` separator in `tx exec`; everything after
 > `--` is the command to run.
@@ -482,9 +507,16 @@ included regular file:
 - `exclude_globs` win over ignore rules. A literal (`node_modules`) or
   `dir/**` glob excludes that path segment at any depth; remaining wildcard
   globs use `globset` semantics. `.agent-tx/` is always excluded regardless
-  of policy.
-- Symlinks are never followed or included in the manifest; directory-copy
-  backends (`copy`, `apfs`) also skip them when populating `shadow/`.
+  of policy, and `.git/` is never tracked by a manifest.
+- Heavy build/dependency directories (`node_modules/`, `target/`) are excluded
+  by default even when a custom policy omits them. Git-tracked files beneath
+  them are kept: a tracked asset is never silently dropped from the manifest,
+  diff, or conflict detection.
+- Symlinks are never followed. Workspace-internal symlinks (relative targets
+  that stay inside the workspace) are preserved as links in `shadow/` and
+  tracked in the manifest, so a regular-file ↔ symlink change is reported as
+  `op: "typechange"` and counted in `typechanges`. Absolute or escaping
+  symlinks are skipped and never copied, tracked, or committed.
 - Files larger than `workspace.max_file_bytes` are omitted from the manifest,
   diff and commit, though directory backends may still copy them into
   `shadow/`.
@@ -512,9 +544,9 @@ directly and fail with exit `1` if it cannot prepare the shadow.
 
 | Backend | Mechanism | Notes |
 |---|---|---|
-| `apfs` | per-file CoW `clonefile`, plain-copy fallback | macOS; covered by tests |
+| `apfs` | per-file CoW `clonefile` on macOS (Linux `FICLONE`), plain-copy fallback | covered by tests |
 | `worktree` | `git worktree add --detach HEAD` | clean git repo required; covered by tests |
-| `copy` | recursive copy | universal fallback; covered by tests |
+| `copy` | recursive copy with CoW/reflink acceleration when available, plain-copy fallback | universal fallback; covered by tests |
 | `overlay` | Linux `overlayfs` mount with writable upper layer | Linux + mount privileges; experimental, not covered |
 
 On Linux, `auto` tries `overlay` first; pass `--backend worktree` or
@@ -607,16 +639,21 @@ All state lives under the workspace’s `.agent-tx/` (best-effort added to
     ├── lock                     # exclusive lock for mutating commands
     ├── policy.yaml              # policy snapshot at `begin`
     ├── source                   # absolute path of the host workspace
-    ├── base_manifest.json       # manifest at `begin` (SHA-256 + size per tracked file)
+    ├── meta.json                # lightweight lifecycle summary + task/owner (kept by gc)
+    ├── base_manifest.json       # manifest at `begin` (SHA-256 + size per tracked file/link)
     ├── base/                    # pristine snapshot (copy/apfs backends)
     ├── shadow/                  # isolated workspace (copy/apfs preserve .git untracked)
+    ├── cache/                   # mtime/ctime/size/inode/sha256 manifest cache (commit bypasses)
     ├── checkpoints/<cp-id>.json # checkpoint metadata + manifest
     ├── checkpoints/<cp-id>/     # checkpoint snapshot
     └── receipts/<seq>.json | .stdout.log | .stderr.log
 ```
 
-`base_manifest.json` and the receipt JSON files are the durable contract;
-`state.db` is an index over them.
+`base_manifest.json`, `meta.json`, and the receipt JSON files are the durable
+contract; `state.db` is an index over them. The manifest cache only
+accelerates read-side walks (`status`/`diff`/`exec`/`list`); `tx commit`
+always recomputes fresh hashes for the host and shadow before conflict
+detection.
 
 ## Scope & non-goals
 
