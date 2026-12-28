@@ -109,9 +109,11 @@ state directory.
     ├── lock                       # flock held by mutating commands
     ├── policy.yaml                # policy snapshot
     ├── source                     # absolute path of the host workspace
-    ├── base_manifest.json         # manifest at begin (tracked files only)
+    ├── meta.json                  # lifecycle summary + task/owner (survives gc)
+    ├── base_manifest.json         # manifest at begin (tracked files + internal symlinks)
     ├── base/                      # begin snapshot (copy, apfs)
     ├── shadow/                    # isolated workspace
+    ├── cache/                     # manifest hash cache (mtime/ctime/size/inode)
     ├── checkpoints/
     │   ├── <cp-id>.json           # metadata + manifest
     │   └── <cp-id>/               # snapshot directory
@@ -154,10 +156,12 @@ for all commands today.
 
 ```rust
 pub struct FileEntry { pub sha256: String, pub size: u64 }
+pub struct SymlinkEntry { pub target: String }
 
 pub struct Manifest {
     pub schema_version: u32,               // currently 1
-    pub files: BTreeMap<String, FileEntry>, // sorted, `/`-separated relative paths
+    pub files: BTreeMap<String, FileEntry>,     // sorted regular files
+    pub symlinks: BTreeMap<String, SymlinkEntry>, // safe workspace-internal links
 }
 ```
 
@@ -242,23 +246,29 @@ a second concurrent mutator fails immediately with
 
 ## Workspace scanning and exclusions
 
-`fsutil::collect_files(root, excludes)` is the single scanner used for base
-manifests, shadow manifests, host manifests, directory copies, and checkpoints
-(with empty excludes for snapshots). Its behavior is intentionally aligned
+`fsutil::collect_entries(root, excludes)` is the single scanner used for
+base manifests, shadow manifests, host manifests, directory copies, and
+checkpoints (with empty excludes for snapshots); `collect_manifest_entries`
+adds the manifest-only `.git` default. Its behavior is intentionally aligned
 with `git status`:
 
 - Uses `ignore::WalkBuilder` with hidden files **included**, `.gitignore` and
   `.git/info/exclude` and global git excludes enabled, parent-directory ignore
   files disabled, symlink following disabled, and `require_git(false)`.
-- `filter_entry` applies `is_excluded` to every entry before descending.
-- Only regular files are returned; symlinks to files or directories are never
-  followed or emitted.
+- `filter_entry` applies the precompiled exclusion matchers to every entry
+  before descending.
+- Regular files and workspace-internal symlinks are returned. Symlinks are
+  never followed; absolute or lexically escaping targets are skipped.
+- `node_modules/` and `target/` are implicit heavy defaults (and `.git/` for
+  manifests). Heavy-directory policy globs are delegated to those defaults so
+  git-tracked assets beneath them survive; other explicit policy excludes win
+  even over tracked files.
 - If the root contains a `.git` directory or file, `git ls-files -z` is run
-  and tracked regular files that the ignore walker dropped are merged back in.
-  Git never ignores tracked files, but the ignore walker has no index; without
-  this merge a tracked file matching a global exclude would vanish from the
-  base manifest and from the shadow, turning into a spurious delete at commit.
-  Policy excludes still win, and symlinks are still skipped.
+  and tracked entries that the ignore walker dropped are merged back in (both
+  regular files and safe symlinks). Git never ignores tracked files, but the
+  ignore walker has no index; without this merge a tracked file matching a
+  global exclude would vanish from the base manifest and from the shadow,
+  turning into a spurious delete at commit.
 
 `is_excluded(rel, excludes)` semantics:
 
@@ -317,8 +327,8 @@ candidate list and fails with exit `1` if `prepare` fails.
 
 | Backend | `prepare` | Checkpoint / rollback | Base restore | Cleanup |
 |---|---|---|---|---|
-| `copy` | Recursive file copy of included files | Full copy / clear + copy from snapshot | From `base/` snapshot | Remove `shadow/` |
-| `apfs` | Same as `copy`, but each file uses `clonefile(2)` with plain-copy fallback | Same as `copy` with CoW cloning | From `base/` snapshot | Remove `shadow/` |
+| `copy` | Recursive copy (and safe internal symlinks) with CoW/reflink attempt + plain-copy fallback | Clone/copy / clear + copy from snapshot | From `base/` snapshot | Remove `shadow/` |
+| `apfs` | Same as `copy`, using `clonefile(2)` on macOS and `FICLONE` on Linux with plain-copy fallback | Same as `copy` with CoW cloning | From `base/` snapshot | Remove `shadow/` |
 | `worktree` | `git worktree add --detach <shadow> HEAD`; requires clean repo | Snapshot working tree excluding `.git`; rollback syncs files while preserving `.git` pointer | `git reset --hard HEAD` + `git clean -fd` | `git worktree remove --force`, fallback `remove_dir_all` |
 | `overlay` | Linux only: `mount -t overlay` with source as lowerdir, transaction-local upper/work dirs, records `overlay-lower` marker | Snapshot merged view; rollback rewrites upper with copies and char-device whiteouts | Clear upper layer | `umount`, remove upper/work/marker/shadow |
 
@@ -338,9 +348,11 @@ excluded everywhere. `worktree` has its own worktree registration. Shadow-side
 
 `begin` also creates a pristine `base/` snapshot only for `copy` and `apfs`;
 `worktree` restores from `HEAD` and `overlay` restores by clearing its upper
-layer. Because `copy_tree` and manifest walks operate on regular files,
-directory snapshots recreate parent directories on demand but do not preserve
-empty directories.
+layer. Directory snapshots and manifest walks preserve safe internal symlinks
+and recreate parent directories on demand, but do not preserve empty
+directories. Symlink writes are validated lexically: parent components are
+never symlinks, leaf symlinks are only replaced when tracked in both base and
+host, and staging uses temp symlink + `rename`.
 
 ### Checkpoint and rollback verification
 
@@ -580,6 +592,15 @@ behavior; update them with any contract change.
 
 ## Extension points and contracts to preserve
 
+- **Listing/GC:** `tx list` is read-only and ordered by `(created_at, id)`;
+  `tx gc` preserves `receipts/`, `meta.json`, `base_manifest.json`,
+  `policy.yaml`, and `source`, and only reclaims pending payloads with an
+  explicit opt-in/`--force` (TTL-gated). Reclaimed pending transactions are
+  marked `aborted` under the transaction lock.
+- **Manifest cache:** `cache/shadow-manifest.json` is keyed by canonical root
+  and file size/mtime/ctime/inode/dev. Read commands may reuse it; `tx commit`
+  and its dry-run always bypass it and rehash both sides before conflict
+  detection.
 - **New backend:** implement `WorkspaceBackend`, add it to `backend_by_name`
   and (if appropriate) `auto_candidates`. Document whether it keeps a `base/`
   snapshot or restores from an intrinsic base; update the `begin` logic that
