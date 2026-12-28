@@ -29,12 +29,26 @@ impl TxContext {
             .with_context(|| format!("loading transaction {tx_id}"))?
             .with_context(|| format!("transaction {tx_id} is not registered"))?;
 
-        let policy = tx_policy::Policy::load(&paths.policy_file())
-            .with_context(|| format!("loading policy {}", paths.policy_file().display()))?;
+        let policy = tx_policy::Policy::load(&paths.policy_file()).with_context(|| {
+            format!(
+                "loading policy snapshot {} (transaction record may be corrupt)",
+                paths.policy_file().display()
+            )
+        })?;
 
-        let backend = backend_by_name(&record.backend)?;
+        let backend = backend_by_name(&record.backend).with_context(|| {
+            format!(
+                "transaction {} records unknown backend {:?}",
+                record.id, record.backend
+            )
+        })?;
 
-        let base_manifest = Manifest::load(&paths.base_manifest())?;
+        let base_manifest = Manifest::load(&paths.base_manifest()).with_context(|| {
+            format!(
+                "loading base manifest {} (transaction record may be corrupt)",
+                paths.base_manifest().display()
+            )
+        })?;
 
         Ok(TxContext {
             paths,
@@ -61,8 +75,23 @@ impl TxContext {
         &self.policy.workspace.exclude_globs
     }
 
-    /// Build a manifest of the shadow workspace in its current state.
+    /// Build a manifest of the shadow workspace, reusing unchanged file
+    /// hashes from the transaction's manifest cache when safe.
     pub fn shadow_manifest(&self) -> Result<Manifest> {
+        let shadow = self.paths.shadow();
+        if !shadow.is_dir() {
+            return Ok(Manifest::default());
+        }
+        Manifest::from_dir_cached(
+            &shadow,
+            self.excludes(),
+            Some(self.policy.workspace.max_file_bytes),
+            &self.paths.shadow_manifest_cache(),
+        )
+    }
+
+    /// Recompute every shadow hash, bypassing the manifest cache.
+    pub fn shadow_manifest_fresh(&self) -> Result<Manifest> {
         let shadow = self.paths.shadow();
         if !shadow.is_dir() {
             return Ok(Manifest::default());
@@ -74,8 +103,9 @@ impl TxContext {
         )
     }
 
-    /// Build a manifest of the host workspace in its current state.
-    pub fn host_manifest(&self) -> Result<Manifest> {
+    /// Recompute every host hash, bypassing the manifest cache. Commit
+    /// conflict detection always uses this path.
+    pub fn host_manifest_fresh(&self) -> Result<Manifest> {
         Manifest::from_dir(
             &self.paths.source,
             self.excludes(),
